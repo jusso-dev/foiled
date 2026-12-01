@@ -29,6 +29,43 @@
     "fd-04",
     "fd-05"
   ],
+  "event_refs": [
+    {
+      "event_id": "fd-01",
+      "source": {
+        "kind": "host",
+        "id": "host-1"
+      }
+    },
+    {
+      "event_id": "fd-02",
+      "source": {
+        "kind": "host",
+        "id": "host-1"
+      }
+    },
+    {
+      "event_id": "fd-03",
+      "source": {
+        "kind": "host",
+        "id": "host-1"
+      }
+    },
+    {
+      "event_id": "fd-04",
+      "source": {
+        "kind": "host",
+        "id": "host-1"
+      }
+    },
+    {
+      "event_id": "fd-05",
+      "source": {
+        "kind": "host",
+        "id": "host-1"
+      }
+    }
+  ],
   "extracted_from": [
     "attempt:steps"
   ],

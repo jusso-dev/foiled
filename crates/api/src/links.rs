@@ -113,7 +113,7 @@ pub fn matcher_signals(events: &[CaptureEvent]) -> ExtraSignals {
     let mut out = ExtraSignals::new();
     for m in &cve_rules().matchers {
         for e in events.iter().filter(|e| m.matches(e)) {
-            out.insert(e.event_id.clone(), vec![StateSignal::Matcher]);
+            out.insert(e.event_ref(), vec![StateSignal::Matcher]);
         }
     }
     out

@@ -163,6 +163,7 @@ impl EventSink {
         let ctx = &self.inner.ctx;
         let seq = self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut out = CaptureEvent {
+            multiple_senders: false,
             event_id: format!("{}-{seq:08x}", ctx.id_prefix),
             ts: ts_ms,
             decoy_id: ctx.decoy_id.clone(),

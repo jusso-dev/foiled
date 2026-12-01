@@ -9,6 +9,9 @@
 //! - the per-token auto-approve flag, which only a human admin can set;
 //! - REST for human tokens is unchanged.
 
+#[path = "common/pinned_demo.rs"]
+mod pinned_demo;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
@@ -70,6 +73,7 @@ fn harness() -> H {
         let c = clock.clone();
         Arc::new(move || c.load(Ordering::SeqCst))
     });
+    pinned_demo::install(&mut state);
     state.ids = Arc::new(move || format!("id{:04}", counter.fetch_add(1, Ordering::SeqCst)));
     H {
         state,

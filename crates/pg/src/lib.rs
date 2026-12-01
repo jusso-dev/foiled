@@ -60,6 +60,18 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0012_review_states_checks",
         include_str!("../../../migrations/postgres/0012_review_states_checks.sql"),
     ),
+    (
+        "0013_publication",
+        include_str!("../../../migrations/postgres/0013_publication.sql"),
+    ),
+    (
+        "0014_capture_event_paging",
+        include_str!("../../../migrations/postgres/0014_capture_event_paging.sql"),
+    ),
+    (
+        "0015_capture_decoy_senders",
+        include_str!("../../../migrations/postgres/0015_capture_decoy_senders.sql"),
+    ),
 ];
 
 /// Arbitrary constant key for the migration advisory lock.
@@ -132,7 +144,7 @@ pub async fn append_audit(client: &Client, r: &AuditRecord) -> Result<(), Error>
         .execute(
             "INSERT INTO audit_log (id, ts, tenant_id, actor_id, actor_kind, action, target,
                 reason_code, reason_text, job_id, idempotency_key, outcome, detail)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (id) DO NOTHING",
             &[
                 &r.id,
                 &r.ts,
@@ -367,6 +379,22 @@ pub async fn ip_iocs(client: &Client, tenant_id: &str, since: i64) -> Result<Vec
         .collect())
 }
 
+const WINDOW_EVENT_COLUMNS: &str = "body, EXISTS (
+    SELECT 1 FROM capture_decoy_senders s
+    WHERE s.tenant_id = e.tenant_id AND s.decoy_id = e.decoy_id
+      AND (s.source_kind, s.source_id) <> (e.source_kind, e.source_id)
+) AS multiple_senders";
+
+fn window_events(rows: &[tokio_postgres::Row]) -> Vec<CaptureEvent> {
+    rows.iter()
+        .filter_map(|r| {
+            let mut event: CaptureEvent = serde_json::from_value(r.get("body")).ok()?;
+            event.multiple_senders = r.get("multiple_senders");
+            Some(event)
+        })
+        .collect()
+}
+
 /// Stamped events for a tenant in `[since, until)`, oldest first.
 pub async fn events_between(
     client: &Client,
@@ -375,40 +403,53 @@ pub async fn events_between(
     until: i64,
     limit: i64,
 ) -> Result<Vec<CaptureEvent>, Error> {
+    let sql = format!(
+        r#"SELECT {WINDOW_EVENT_COLUMNS} FROM capture_events AS e JOIN capture_decoy_senders src USING (tenant_id, decoy_id, source_kind, source_id) WHERE tenant_id = $1 AND ts >= $2 AND ts < $3
+             ORDER BY ts, event_id COLLATE "C", source_kind COLLATE "C", src.fingerprint LIMIT $4"#
+    );
     let rows = client
-        .query(
-            "SELECT body FROM capture_events WHERE tenant_id = $1 AND ts >= $2 AND ts < $3
-             ORDER BY ts, event_id LIMIT $4",
-            &[&tenant_id, &since, &until, &limit],
-        )
+        .query(&sql, &[&tenant_id, &since, &until, &limit])
         .await?;
-    Ok(rows
-        .iter()
-        .filter_map(|r| serde_json::from_value(r.get("body")).ok())
-        .collect())
+    Ok(window_events(&rows))
 }
 
-/// Events strictly after `(after_ts, after_id)` in `(ts, event_id)` order,
-/// for continuing an export past a cut (#13).
+/// Continue an export in (timestamp, event ID, sender kind, fingerprint) order.
 pub async fn events_after(
     client: &Client,
     tenant_id: &str,
-    after_ts: i64,
-    after_id: &str,
+    after: &foiled_core::capture::EventCursor,
     until: i64,
     limit: i64,
 ) -> Result<Vec<CaptureEvent>, Error> {
+    let kind = after
+        .kind
+        .map_or("", foiled_core::capture::SourceKind::as_str);
+    let fingerprint = after
+        .sender_fingerprint
+        .as_ref()
+        .map_or(&[][..], |v| v.as_slice());
+    // Empty sender sorts before both allowed kinds, replaying a legacy cursor's
+    // ambiguous (ts, event_id) boundary before continuing with exact v2 cursors.
+    let sql = format!(
+        r#"SELECT {WINDOW_EVENT_COLUMNS} FROM capture_events AS e JOIN capture_decoy_senders src USING (tenant_id, decoy_id, source_kind, source_id) WHERE tenant_id = $1 AND
+        (ts, event_id COLLATE "C", source_kind COLLATE "C", src.fingerprint) > ($2, $3, $4, $5)
+        AND ts < $6 ORDER BY ts, event_id COLLATE "C", source_kind COLLATE "C", src.fingerprint LIMIT $7"#
+    );
     let rows = client
         .query(
-            "SELECT body FROM capture_events WHERE tenant_id = $1 AND (ts, event_id) > ($2, $3)
-             AND ts < $4 ORDER BY ts, event_id LIMIT $5",
-            &[&tenant_id, &after_ts, &after_id, &until, &limit],
+            &sql,
+            &[
+                &tenant_id,
+                &after.ts,
+                &after.event_id,
+                &kind,
+                &fingerprint,
+                &until,
+                &limit,
+            ],
         )
         .await?;
-    Ok(rows
-        .iter()
-        .filter_map(|r| serde_json::from_value(r.get("body")).ok())
-        .collect())
+    Ok(window_events(&rows))
 }
 
 /// One stored analyst decision (`link_overrides`).
@@ -938,7 +979,7 @@ pub async fn put_review_state(
 }
 
 async fn insert_version(
-    client: &Client,
+    client: &impl tokio_postgres::GenericClient,
     w: &foiled_core::writeup::WriteUp,
     action: &str,
     actor_id: &str,
@@ -1043,41 +1084,74 @@ pub async fn list_writeups(
     Ok(bodies(&rows, "body"))
 }
 
-/// Replace a write-up if its stored version is `expected`, and append the
-/// version row, in one transaction. False, writing nothing, otherwise.
+/// Commit status, history, snapshot and invalidation together. The write-up
+/// CAS serialises competing decisions; the global slug index serialises
+/// publishers of different write-ups. Dropping the transaction rolls it back.
 pub async fn update_writeup(
-    client: &Client,
+    client: &mut Client,
     w: &foiled_core::writeup::WriteUp,
     expected: u32,
     action: &str,
     actor_id: &str,
+    page: Option<&foiled_core::writeup::PublicPage>,
 ) -> Result<bool, Error> {
+    use foiled_core::writeup::WriteUpStatus;
+    if (w.status == WriteUpStatus::Published) != page.is_some()
+        || page.is_some_and(|p| p.slug != w.slug || p.version != w.version)
+    {
+        return Ok(false);
+    }
+    let tx = client.transaction().await?;
     let version = i32::try_from(w.version).unwrap_or(i32::MAX);
     let expected = i32::try_from(expected).unwrap_or(i32::MAX);
-    in_transaction(client, async {
-        let n = client
-            .execute(
-                "UPDATE writeups SET status = $3, version = $4, updated_at = $5, body = $6
-                 WHERE tenant_id = $1 AND writeup_id = $2 AND version = $7",
-                &[
-                    &w.tenant_id,
-                    &w.writeup_id,
-                    &w.status.as_str(),
-                    &version,
-                    &w.updated_at,
-                    &json(w),
-                    &expected,
-                ],
-            )
-            .await?;
-        if n != 1 {
-            return Ok(None);
+    let n = tx
+        .execute(
+            "UPDATE writeups SET status = $3, version = $4, updated_at = $5, body = $6
+         WHERE tenant_id = $1 AND writeup_id = $2 AND version = $7",
+            &[
+                &w.tenant_id,
+                &w.writeup_id,
+                &w.status.as_str(),
+                &version,
+                &w.updated_at,
+                &json(w),
+                &expected,
+            ],
+        )
+        .await?;
+    if n != 1 {
+        return Ok(false);
+    }
+    if let Some(p) = page {
+        let inserted = tx.execute(
+            "INSERT INTO public_pages (slug, tenant_id, writeup_id, version, visible_from, page)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+            &[&w.slug, &w.tenant_id, &w.writeup_id, &version, &p.visible_from, &json(p)],
+        ).await?;
+        if inserted != 1 {
+            return Ok(false);
         }
-        insert_version(client, w, action, actor_id).await?;
-        Ok(Some(()))
-    })
-    .await
-    .map(|r| r.is_some())
+    } else if w.status == WriteUpStatus::Withdrawn {
+        tx.execute(
+            "DELETE FROM public_pages WHERE tenant_id = $1 AND writeup_id = $2",
+            &[&w.tenant_id, &w.writeup_id],
+        )
+        .await?;
+    }
+    if matches!(
+        w.status,
+        WriteUpStatus::Published | WriteUpStatus::Withdrawn
+    ) {
+        tx.execute(
+            "INSERT INTO public_page_purges (slug) VALUES ($1)
+                    ON CONFLICT (slug) DO UPDATE SET id = EXCLUDED.id",
+            &[&w.slug],
+        )
+        .await?;
+    }
+    insert_version(&tx, w, action, actor_id).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// One stored write-up version.
@@ -1114,60 +1188,25 @@ pub async fn writeup_versions(
         .collect())
 }
 
-/// Store a write-up's public page, replacing its earlier one. False when
-/// another write-up holds the slug.
-pub async fn put_public_page(
+/// Read pending invalidations. Duplicate deliveries are harmless.
+pub async fn pending_page_purges(
     client: &Client,
-    tenant_id: &str,
-    writeup_id: &str,
-    page: &foiled_core::writeup::PublicPage,
-) -> Result<bool, Error> {
-    in_transaction(client, async {
-        let version = i32::try_from(page.version).unwrap_or(i32::MAX);
-        // An older snapshot never replaces a newer one for the same write-up.
-        let newer = client
-            .query_opt(
-                "SELECT 1 FROM public_pages WHERE tenant_id = $1 AND writeup_id = $2 AND version > $3",
-                &[&tenant_id, &writeup_id, &version],
-            )
-            .await?;
-        if newer.is_some() {
-            return Ok(Some(()));
-        }
-        client
-            .execute(
-                "DELETE FROM public_pages WHERE tenant_id = $1 AND writeup_id = $2 AND slug <> $3",
-                &[&tenant_id, &writeup_id, &page.slug],
-            )
-            .await?;
-        let n = client
-            .execute(
-                "INSERT INTO public_pages (slug, tenant_id, writeup_id, version, visible_from, page)
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (slug) DO UPDATE SET version = EXCLUDED.version,
-                   visible_from = EXCLUDED.visible_from, page = EXCLUDED.page
-                 WHERE public_pages.tenant_id = EXCLUDED.tenant_id
-                   AND public_pages.writeup_id = EXCLUDED.writeup_id
-                   AND public_pages.version <= EXCLUDED.version",
-                &[&page.slug, &tenant_id, &writeup_id, &version, &page.visible_from, &json(page)],
-            )
-            .await?;
-        Ok(if n == 1 { Some(()) } else { None })
-    })
-    .await
-    .map(|r| r.is_some())
+    slug: Option<&str>,
+    limit: i64,
+) -> Result<Vec<(i64, String)>, Error> {
+    let rows = client
+        .query(
+            "SELECT id, slug FROM public_page_purges
+        WHERE ($1::text IS NULL OR slug = $1) ORDER BY id LIMIT $2",
+            &[&slug, &limit],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
 }
 
-pub async fn remove_public_page(
-    client: &Client,
-    tenant_id: &str,
-    writeup_id: &str,
-) -> Result<(), Error> {
+pub async fn finish_page_purge(client: &Client, id: i64) -> Result<(), Error> {
     client
-        .execute(
-            "DELETE FROM public_pages WHERE tenant_id = $1 AND writeup_id = $2",
-            &[&tenant_id, &writeup_id],
-        )
+        .execute("DELETE FROM public_page_purges WHERE id = $1", &[&id])
         .await?;
     Ok(())
 }
@@ -2093,8 +2132,8 @@ pub async fn stix_day_inputs(
     ))
 }
 
-/// Count and newest arrival of a tenant's events in `[since, until)`, as
-/// `"<count>:<max received_at>"`.
+/// Count, newest arrival and (when nonzero) number of envelopes on decoys
+/// with multiple authenticated senders in the window.
 pub async fn event_signature(
     client: &Client,
     tenant_id: &str,
@@ -2103,8 +2142,12 @@ pub async fn event_signature(
 ) -> Result<String, Error> {
     let r = client
         .query_one(
-            "SELECT count(*)::text || ':' || coalesce(max(received_at), 0)::text AS sig
-             FROM capture_events WHERE tenant_id = $1 AND ts >= $2 AND ts < $3",
+            "SELECT count(*)::text || ':' || coalesce(max(received_at), 0)::text ||
+             coalesce(':' || nullif(count(*) FILTER (WHERE EXISTS (
+                 SELECT 1 FROM capture_decoy_senders s WHERE s.tenant_id=e.tenant_id
+                 AND s.decoy_id=e.decoy_id AND (s.source_kind,s.source_id) <> (e.source_kind,e.source_id)
+             )), 0)::text,'') AS sig
+             FROM capture_events e WHERE tenant_id = $1 AND ts >= $2 AND ts < $3",
             &[&tenant_id, &since, &until],
         )
         .await?;

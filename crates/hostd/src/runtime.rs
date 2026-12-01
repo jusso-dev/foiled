@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use foiled_core::agent::{DecoyParams, FailureCode, SandboxRuntime};
+use foiled_core::agent::{DeadlineStop, DecoyParams, FailureCode, SandboxRuntime};
 
 use crate::config::{ConfigError, HostConfig};
 use crate::docker::DockerRuntime;
@@ -19,7 +19,9 @@ use crate::docker::DockerRuntime;
 pub fn from_config(cfg: &HostConfig) -> Result<(SandboxRuntime, Arc<dyn Runtime>), ConfigError> {
     let kind = cfg.runtime()?;
     let runtime: Arc<dyn Runtime> = match kind {
-        SandboxRuntime::Docker => Arc::new(DockerRuntime::new(cfg.docker.clone())),
+        SandboxRuntime::Docker => {
+            Arc::new(DockerRuntime::new(cfg.docker.clone(), cfg.host_id.clone()))
+        }
         SandboxRuntime::Fake => Arc::new(FakeRuntime::default()),
         SandboxRuntime::Firecracker => return Err(ConfigError::RuntimeNotBuiltIn(kind)),
     };
@@ -28,6 +30,7 @@ pub fn from_config(cfg: &HostConfig) -> Result<(SandboxRuntime, Arc<dyn Runtime>
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecoySpec {
+    pub job_id: String,
     pub decoy_id: String,
     pub params: DecoyParams,
 }
@@ -77,6 +80,15 @@ impl std::fmt::Display for RuntimeError {
 
 pub type RtResult<T> = Result<T, RuntimeError>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guest {
+    pub decoy_id: String,
+    pub instance: String,
+    pub running: bool,
+    pub params: Option<DecoyParams>,
+    pub job_id: Option<String>,
+}
+
 /// Blocking interface; the agent runs it on a blocking thread.
 pub trait Runtime: Send + Sync {
     /// Read-only checks that a later `create` would also run (for Docker,
@@ -96,6 +108,22 @@ pub trait Runtime: Send + Sync {
     /// Push buffered capture for this decoy to the host buffer.
     fn capture_flush(&self, decoy_id: &str) -> RtResult<()>;
     fn running(&self) -> Vec<String>;
+    fn running_now(&self) -> RtResult<Vec<String>> {
+        Ok(self.running())
+    }
+    fn deadline_stops(&self) -> Vec<DeadlineStop> {
+        Vec::new()
+    }
+    fn acknowledge_deadline_stops(&self, _stops: &[DeadlineStop]) {}
+
+    /// Inventory from the runtime, including stopped containers, for recovery.
+    fn guests(&self) -> RtResult<Vec<Guest>> {
+        Ok(Vec::new())
+    }
+    /// Stop exactly the observed incarnation (a Docker CID, never a reused name).
+    fn freeze(&self, guest: &Guest) -> RtResult<()> {
+        self.stop(&guest.decoy_id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +221,13 @@ impl Runtime for FakeRuntime {
     fn running(&self) -> Vec<String> {
         self.running.lock().unwrap().clone()
     }
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

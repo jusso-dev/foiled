@@ -218,10 +218,7 @@ fn looks_encrypted(e: &CaptureEvent) -> bool {
 /// Build the timeline for one attempt. `events` may contain other events;
 /// only the attempt's are used. Order is time, then event id.
 pub fn build_timeline(attempt: &Attempt, events: &[CaptureEvent]) -> Timeline {
-    let mut mine: Vec<&CaptureEvent> = events
-        .iter()
-        .filter(|e| attempt.event_ids.contains(&e.event_id))
-        .collect();
+    let mut mine: Vec<&CaptureEvent> = crate::attempt::EventIndex::new(events).for_attempt(attempt);
     mine.sort_by(|a, b| (a.ts, &a.event_id).cmp(&(b.ts, &b.event_id)));
     mine.dedup_by(|a, b| a.event_id == b.event_id);
 
@@ -453,7 +450,14 @@ mod tests {
                 json!({"method": "GET", "path": "/"}),
             ),
         ];
-        let extra = ExtraSignals::from([("b".to_string(), vec![StateSignal::Matcher])]);
+        let extra = ExtraSignals::from([(
+            events
+                .iter()
+                .find(|e| e.event_id == "b")
+                .unwrap()
+                .event_ref(),
+            vec![StateSignal::Matcher],
+        )]);
         let mut attempt = build(&events, DEFAULT_IDLE_GAP_MS, &extra).remove(0);
         attempt.event_ids.push("purged".into());
         let t = build_timeline(&attempt, &events);

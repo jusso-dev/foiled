@@ -25,6 +25,15 @@
   "event_ids": [
     "fd-05"
   ],
+  "event_refs": [
+    {
+      "event_id": "fd-05",
+      "source": {
+        "kind": "host",
+        "id": "host-1"
+      }
+    }
+  ],
   "extracted_from": [
     "quarantine:data.sha256",
     "quarantine:payload_ref"

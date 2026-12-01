@@ -211,7 +211,13 @@ export type StateSignal =
   | "yara"
   | "canary";
 
+export interface CaptureSource {
+  kind: "host" | "sensor";
+  id: string;
+}
+
 export interface Attempt {
+  source?: CaptureSource;
   attempt_id: string;
   tenant_id: string;
   decoy_id: string;
@@ -426,6 +432,7 @@ export interface Ioc {
   decoy_ids: string[];
   catalogue_ids: string[];
   event_ids: string[];
+  event_refs?: { event_id: string; source: CaptureSource | null }[];
   extracted_from: string[];
   enrichment: {
     provider: string;

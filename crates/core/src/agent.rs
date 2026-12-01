@@ -315,6 +315,14 @@ impl SandboxRuntime {
     }
 }
 
+/// Confirmed local deadline stop. Scoped to one installed generation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeadlineStop {
+    pub decoy_id: String,
+    pub generation: u32,
+}
+
 /// Periodic host health report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -325,6 +333,8 @@ pub struct Heartbeat {
     pub publicly_exposed: bool,
     pub free_disk_bytes: u64,
     pub running_decoys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deadline_stops: Vec<DeadlineStop>,
     /// Host clock at send time, Unix ms. The control plane computes skew.
     pub host_time: i64,
     pub buffered_events: u64,

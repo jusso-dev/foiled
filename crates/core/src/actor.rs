@@ -1017,13 +1017,9 @@ struct Sent {
 }
 
 impl Sent {
-    fn of(a: &Attempt, events: &BTreeMap<&str, &CaptureEvent>) -> Self {
+    fn of(a: &Attempt, events: &crate::attempt::EventIndex<'_>) -> Self {
         let mut names = BTreeSet::new();
-        let mine: Vec<&CaptureEvent> = a
-            .event_ids
-            .iter()
-            .filter_map(|id| events.get(id.as_str()).copied())
-            .collect();
+        let mine: Vec<&CaptureEvent> = events.for_attempt(a);
         for e in mine.iter().filter(|e| {
             matches!(
                 e.channel,
@@ -1210,11 +1206,7 @@ pub fn subjects(input: &SubjectInput<'_>) -> Vec<Subject> {
             countries: input.countries.get(&a.src).cloned().into_iter().collect(),
         });
     }
-    let event_by_id: BTreeMap<&str, &CaptureEvent> = input
-        .events
-        .iter()
-        .map(|e| (e.event_id.as_str(), e))
-        .collect();
+    let event_by_id = crate::attempt::EventIndex::new(input.events);
     // Built only for attempts with a callback indicator.
     let mut sent: BTreeMap<&str, Sent> = BTreeMap::new();
     // Per subject, the indicator index of each IOC already added.

@@ -181,11 +181,12 @@ async fn enrol_place_buffer_replay_renew_and_revoke() {
         cp: ControlPlane::new(&base, &sensor_id, None)
             .unwrap()
             .with_role(Role::Sensor),
-        buffer: OfflineBuffer::open(dir.path().join("buffer"), 256 * 1024 * 1024).unwrap(),
+        buffer: OfflineBuffer::open(dir.path().join("buffer"), 256 * 1024 * 1024)
+            .unwrap()
+            .into(),
         publicly_exposed: true,
         kvm_present: false,
         state_dir: dir.path().to_path_buf(),
-        decoys: Default::default(),
     };
     assert_eq!(agent.run_jobs(NOW).await.unwrap().executed, 1);
     assert_eq!(store.decoy(&decoy).unwrap().state, DecoyState::Healthy);
@@ -379,11 +380,12 @@ async fn an_event_for_a_moved_decoy_is_dropped_without_stalling_the_buffer() {
         cp: ControlPlane::new(&base, &a, None)
             .unwrap()
             .with_role(Role::Sensor),
-        buffer: OfflineBuffer::open(dir.path().join("buffer"), 1 << 20).unwrap(),
+        buffer: OfflineBuffer::open(dir.path().join("buffer"), 1 << 20)
+            .unwrap()
+            .into(),
         publicly_exposed: true,
         kvm_present: false,
         state_dir: dir.path().to_path_buf(),
-        decoys: Default::default(),
     };
     agent.capture(&event(&mine, "m1")).unwrap();
     agent.capture(&event(&theirs, "stale")).unwrap();

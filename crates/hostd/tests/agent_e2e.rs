@@ -94,11 +94,12 @@ fn agent(base: &str, dir: &std::path::Path, allow: &[&str]) -> (Agent, Arc<FakeR
         runtime: runtime.clone(),
         sandbox_runtime: SandboxRuntime::Fake,
         cp: ControlPlane::new(base, "host-1", None).unwrap(),
-        buffer: OfflineBuffer::open(dir.join("buffer"), 1 << 30).unwrap(),
+        buffer: OfflineBuffer::open(dir.join("buffer"), 1 << 30)
+            .unwrap()
+            .into(),
         publicly_exposed: true,
         kvm_present: false,
         state_dir: dir.to_path_buf(),
-        decoys: Default::default(),
     };
     (agent, runtime)
 }
@@ -143,6 +144,44 @@ async fn operator_launch_reaches_a_healthy_decoy_through_the_agent() {
 }
 
 #[tokio::test]
+async fn a_lost_ack_is_retried_after_restart_without_running_the_job_again() {
+    let (store, state) = control_plane_state();
+    let once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let app = router(state)
+        .layer(middleware::from_fn(mtls_stand_in))
+        .layer(middleware::from_fn(move |req: Request, next: Next| {
+            let once = once.clone();
+            async move {
+                if req.uri().path().ends_with(":ack")
+                    && once.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return axum::http::Response::builder()
+                        .status(503)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                }
+                next.run(req).await
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let allow = ["emulator:redis/redis-7.0"];
+    let decoy = operator_create(&base, "emulator/redis/7.0").await;
+    let (mut original, rt) = agent(&base, dir.path(), &allow);
+    assert!(original.run_jobs(NOW).await.is_err());
+    assert_eq!(rt.calls().len(), 2);
+    assert_eq!(store.decoy(&decoy).unwrap().state, DecoyState::Pending);
+    drop(original);
+    let (mut restarted, rt) = agent(&base, dir.path(), &allow);
+    restarted.run_jobs(NOW + 301_000).await.unwrap();
+    assert!(rt.calls().is_empty());
+    assert_eq!(store.decoy(&decoy).unwrap().state, DecoyState::Healthy);
+    server.abort();
+}
+
+#[tokio::test]
 async fn unlisted_artefacts_are_refused_and_reported() {
     let (store, state) = control_plane_state();
     let (base, _server) = serve(state).await;
@@ -153,7 +192,7 @@ async fn unlisted_artefacts_are_refused_and_reported() {
     let report = agent.run_jobs(NOW).await.unwrap();
     assert_eq!(report.rejected, 1);
     assert!(runtime.calls().is_empty(), "nothing ran");
-    assert_eq!(store.decoy(&decoy).unwrap().state, DecoyState::Pending);
+    assert_eq!(store.decoy(&decoy).unwrap().state, DecoyState::Failed);
     let rec = store
         .audit()
         .into_iter()

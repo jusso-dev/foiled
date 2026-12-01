@@ -25,6 +25,15 @@
   "event_ids": [
     "fd-06"
   ],
+  "event_refs": [
+    {
+      "event_id": "fd-06",
+      "source": {
+        "kind": "host",
+        "id": "host-1"
+      }
+    }
+  ],
   "extracted_from": [
     "application:src.ip"
   ],

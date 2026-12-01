@@ -182,7 +182,27 @@ async fn acks_move_the_decoy_through_allowed_states_and_are_audited() {
     assert_eq!(rec.detail["decoy_state"], "healthy");
 
     let (s, _) = host(&h, 1, &ack, ok).await;
-    assert_eq!(s, StatusCode::CONFLICT, "acks are not replayable");
+    assert_eq!(
+        s,
+        StatusCode::NO_CONTENT,
+        "identical ACK replay is idempotent"
+    );
+    assert_eq!(
+        h.store
+            .audit()
+            .iter()
+            .filter(|r| r.action == "job.ack")
+            .count(),
+        1
+    );
+    let (s, _) = host(
+        &h,
+        1,
+        &ack,
+        json!({"job_id": job.job_id,"outcome":"failed"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -203,6 +223,7 @@ async fn a_rotation_rebuilds_and_bumps_the_generation() {
     assert_eq!(s, StatusCode::ACCEPTED);
     let rotate = keys().verify(&lease(&h, 1, "host-1").await[0]).unwrap();
     assert_eq!(rotate.kind, JobKind::DecoyRotate);
+    assert_eq!(rotate.decoy.as_ref().unwrap().generation, 2);
     assert_eq!(rotate.reason.unwrap().text, "scheduled");
     let (s, _) = host(
         &h,
@@ -303,9 +324,10 @@ async fn impossible_reported_states_are_refused() {
 }
 
 #[tokio::test]
-async fn rejected_jobs_are_audited_as_denied() {
-    let h = harness(true);
-    create_redis(&h).await;
+async fn rejected_jobs_are_audited_and_release_the_launch_slot() {
+    let mut h = harness(true);
+    h.state.limits.max_live_decoys = 1;
+    let decoy = create_redis(&h).await;
     let job = keys().verify(&lease(&h, 1, "host-1").await[0]).unwrap();
     let (s, _) = host(&h, 1, &format!("/v0/hosts/host-1/jobs/{}:ack", job.job_id),
         json!({"job_id": job.job_id, "outcome": "rejected", "detail": "artefact not on allow-list"})).await;
@@ -317,6 +339,15 @@ async fn rejected_jobs_are_audited_as_denied() {
         .find(|a| a.action == "job.ack")
         .unwrap();
     assert_eq!(rec.outcome, foiled_core::audit::Outcome::Denied);
+    assert_eq!(h.store.decoy(&decoy).unwrap().state, DecoyState::Failed);
+    create_redis(&h).await;
+    let (s, _) = operator(
+        &h,
+        &format!("/v0/decoys/{decoy}:reset"),
+        json!({"reason":{"code":"operator_manual","text":"retry"}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -396,7 +427,7 @@ async fn failure_codes_on_a_non_failed_outcome_are_refused() {
         &h,
         1,
         &path,
-        json!({"job_id": job.job_id, "outcome": "succeeded"}),
+        json!({"job_id": job.job_id, "outcome": "succeeded", "decoy_state":"healthy"}),
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");

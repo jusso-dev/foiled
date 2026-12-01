@@ -76,7 +76,8 @@ pub const CHUNK: usize = 500;
 /// it lapses.
 pub const LEASE_MS: i64 = 10 * 60 * 1000;
 /// Bump to rebuild every day when the materialiser's output changes.
-const MATERIALISER_VERSION: &str = "2";
+const MATERIALISER_VERSION: &str = "3";
+const SCOPED_EVENTS: &str = "#event-identity-v2";
 
 /// Work one run may do for one tenant. A run that stops early leaves the
 /// rest to the next run.
@@ -276,6 +277,7 @@ fn published_stub(id: &str, ty: &str, value: &str, attempts: Vec<String>) -> Opt
         decoy_ids: vec![],
         catalogue_ids: vec![],
         event_ids: vec![],
+        event_refs: vec![],
         extracted_from: vec![],
         enrichment: vec![],
         fingerprint: None,
@@ -418,8 +420,37 @@ impl Run<'_> {
                 .is_some_and(|p| p.phase == DayPhase::Building)
                 .then_some(*d)
         }));
+        // Existing materialisations may predate source-qualified joins. Rebuild
+        // retained historical days only while their original evidence is intact.
+        // Check at most two extra days per run, even on a long-lived installation.
+        let mut legacy = days
+            .iter()
+            .filter(|(day, r)| {
+                !candidates.contains(day)
+                    && r.progress.is_none()
+                    && !r.signature.ends_with(SCOPED_EVENTS)
+            })
+            .map(|(&day, r)| (r.served_ms, day))
+            .collect::<Vec<_>>();
+        legacy.sort_unstable();
+        if legacy.len() > QUIET_REBUILDS_PER_RUN {
+            self.r.incomplete = true;
+        }
+        for (_, day) in legacy.into_iter().take(QUIET_REBUILDS_PER_RUN) {
+            candidates.insert(day);
+        }
         for day in candidates {
             let mut rec = days.get(&day).cloned().unwrap_or_default();
+            // Part zero clears all staged rows. Never combine an old part's
+            // source-blind conclusions with parts built using scoped evidence.
+            let old_build = rec
+                .progress
+                .as_ref()
+                .filter(|p| p.phase == DayPhase::Building && !p.signature.ends_with(SCOPED_EVENTS))
+                .map(|p| p.signature.clone());
+            if old_build.is_some() {
+                rec.progress = None;
+            }
             match &rec.progress {
                 Some(p) if p.phase == DayPhase::Building => {}
                 // Built and waiting to be published: rebuilt after that.
@@ -431,13 +462,30 @@ impl Run<'_> {
                         .store
                         .event_signature(self.tenant_id, since, until)
                         .await?;
+                    if day < today - (WINDOW_DAYS - 1) * DAY_MS {
+                        let previous = old_build
+                            .as_deref()
+                            .unwrap_or(&rec.signature)
+                            .split('#')
+                            .next()
+                            .unwrap_or("");
+                        if previous.split(':').take(2).ne(events.split(':').take(2)) {
+                            // Retention or later arrivals changed the corpus. Preserve the
+                            // historical snapshot. Its decisions cannot safely be replayed.
+                            rec.signature.push_str("#archived-unreplayable");
+                            rec.signature.push_str(SCOPED_EVENTS);
+                            self.put_day(day, rec.clone()).await?;
+                            days.insert(day, rec);
+                            continue;
+                        }
+                    }
                     let inputs = self
                         .state
                         .store
                         .stix_day_inputs(self.tenant_id, PUBLISHED, day, self.now)
                         .await?;
-                    let signature = format!("{events}#{inputs}#{config}");
-                    if rec.signature == signature {
+                    let signature = format!("{events}#{inputs}#{config}{SCOPED_EVENTS}");
+                    if rec.signature == signature && old_build.is_none() {
                         self.r.days_skipped += 1;
                         continue;
                     }

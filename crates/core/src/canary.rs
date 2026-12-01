@@ -1058,6 +1058,7 @@ mod tests {
         data.insert("method".into(), "GET".into());
         data.insert("path".into(), path.clone().into());
         let event = CaptureEvent {
+            multiple_senders: false,
             event_id: "evt-canary-1".into(),
             ts: T0 + 3_600_000,
             decoy_id: hit.decoy_id.clone(),

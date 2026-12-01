@@ -12,6 +12,11 @@
     "publicly_exposed": { "type": "boolean" },
     "free_disk_bytes": { "type": "integer", "minimum": 0 },
     "running_decoys": { "type": "array", "items": { "type": "string" } },
+    "deadline_stops": {
+      "type": "array", "maxItems": 100,
+      "items": { "type": "object", "additionalProperties": false, "required": ["decoy_id", "generation"],
+        "properties": { "decoy_id": { "type": "string" }, "generation": { "type": "integer", "minimum": 1 } } }
+    },
     "host_time": { "type": "integer", "description": "Host clock, Unix ms. The control plane derives clock skew." },
     "buffered_events": { "type": "integer", "minimum": 0 },
     "dropped_events": { "type": "integer", "minimum": 0 },

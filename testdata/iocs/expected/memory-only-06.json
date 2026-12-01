@@ -25,6 +25,15 @@
   "event_ids": [
     "mem-03"
   ],
+  "event_refs": [
+    {
+      "event_id": "mem-03",
+      "source": {
+        "kind": "host",
+        "id": "host-1"
+      }
+    }
+  ],
   "extracted_from": [
     "hook:data.request_slice_sha256"
   ],

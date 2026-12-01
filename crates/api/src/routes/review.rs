@@ -134,17 +134,12 @@ pub(crate) async fn links_by_attempt(
             .or_default()
             .insert((o.kind, o.target.clone()), o.decision.clone());
     }
-    let events: HashMap<&str, &foiled_core::capture::CaptureEvent> =
-        m.events.iter().map(|e| (e.event_id.as_str(), e)).collect();
+    let events = foiled_core::attempt::EventIndex::new(&m.events);
     let cfg = ConfidenceConfig::default();
     let empty = BTreeMap::new();
     let mut out = BTreeMap::new();
     for a in &m.attempts {
-        let mine: Vec<_> = a
-            .event_ids
-            .iter()
-            .filter_map(|id| events.get(id.as_str()).map(|e| (*e).clone()))
-            .collect();
+        let mine: Vec<_> = events.for_attempt(a).into_iter().cloned().collect();
         let links = crate::links::links_for_attempt(
             &cfg,
             state.catalogue.get(&a.catalogue_id),

@@ -8,6 +8,9 @@
 //! and review the diff.
 
 use std::path::{Path, PathBuf};
+#[path = "common/pinned_demo.rs"]
+mod pinned_demo;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
@@ -122,6 +125,7 @@ async fn harness(cfg: McpConfig) -> Harness {
         let c = clock.clone();
         Arc::new(move || c.load(Ordering::SeqCst))
     });
+    pinned_demo::install(&mut state);
     state.ids = Arc::new(move || format!("id{:04}", counter.fetch_add(1, Ordering::SeqCst)));
     state.mcp = Arc::new(cfg);
     Harness {

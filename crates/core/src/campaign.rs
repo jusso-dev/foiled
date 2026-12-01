@@ -268,15 +268,10 @@ pub fn attempt_signals(
     attack_rules: &[AttackRule],
     cve_rules: &Rules,
 ) -> BTreeMap<String, AttemptSignals> {
-    let by_id: BTreeMap<&str, &CaptureEvent> =
-        events.iter().map(|e| (e.event_id.as_str(), e)).collect();
+    let by_id = crate::attempt::EventIndex::new(events);
     let mut out = BTreeMap::new();
     for a in attempts {
-        let mine: Vec<CaptureEvent> = a
-            .event_ids
-            .iter()
-            .filter_map(|id| by_id.get(id.as_str()).map(|e| (*e).clone()))
-            .collect();
+        let mine: Vec<CaptureEvent> = by_id.for_attempt(a).into_iter().cloned().collect();
         let tiers = crate::cvemap::evaluate(cve_rules, &mine, &[]);
         // ATT&CK rules see which signatures matched as `data.matcher_id`,
         // as in the confidence links.

@@ -8,6 +8,14 @@ This document is the contract for that behaviour. It defines the decoy lifecycle
 
 Related: runtime interface (#3), network isolation (#4), catalogue entries and digests (#5, #6), capture layer (#9), YARA enrichment (#11), alerting (#15), retention and personal information (#16), canaries (#17), fingerprint resistance and Honeyscore (#18), control plane API (#21), emulation and decoy modules (#30), host agent (#41). Background on burnt decoys and feed age is in [research/lessons.md](research/lessons.md) and [research/landscape.md](research/landscape.md).
 
+## Upgrading hosts with existing jobs
+
+Apply D1 migration 0008 and deploy the API before upgrading hosts. The new API accepts earlier host reports. Updated hosts can send generation-specific deadline stops. A repeated identical acknowledgement returns 204. The API records the result, decoy projection and pending audit delivery together. PostgreSQL outages can delay the audit entry.
+
+The migration fails pending, recipe-only creates when their stored parameters prove the host gate could never admit them. They release their launch capacity. For an older terminal job with a still-pending decoy and a runnable artefact, inspect the assigned host's container, generation labels and audit trail before requesting another lifecycle operation. A legacy replay key alone cannot distinguish a crash before execution from a lost acknowledgement after execution.
+
+Docker guests created by the upgraded host carry their signed run parameters as labels. On upgrade, the host freezes older running Foiled guests on its dedicated lab network when it cannot establish their deadline. Preserve the old generation's evidence before rebuilding. Successor jobs reserve distinct generation numbers when queued. Failed or abandoned builds can leave gaps.
+
 ## Rules that never bend
 
 1. **Never return a known-compromised guest to service without a rebuild from the catalogue digest.** No in-place reboot, no resume after pause, no restore from a forensic snapshot.

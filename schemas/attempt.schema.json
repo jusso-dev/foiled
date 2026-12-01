@@ -12,6 +12,7 @@
     "decoy_id": { "type": "string", "minLength": 1 },
     "catalogue_id": { "type": "string", "minLength": 1 },
     "decoy_kind": { "enum": ["sandbox", "emulation"] },
+    "source": { "type": "object", "required": ["kind", "id"], "additionalProperties": false, "properties": { "kind": { "enum": ["host", "sensor"] }, "id": { "type": "string" } } },
     "sensor_id": { "type": ["string", "null"] },
     "src": { "type": "string", "minLength": 1 },
     "first_seen": { "type": "integer" },

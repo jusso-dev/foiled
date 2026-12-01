@@ -31,7 +31,7 @@ use crate::attack::{AttackSidecar, TechniqueInfo};
 use crate::attempt::{Attempt, AttemptState};
 use crate::catalogue::DecoyKind;
 use crate::confidence::{Band, ConfidenceLink, Feedback, LinkKind};
-use crate::ioc::{Ioc, IocRole, IocType, export_refs};
+use crate::ioc::{Ioc, IocRole, IocType, redact_ioc_for_export};
 use crate::share::Tlp;
 use crate::timeline::printable;
 
@@ -296,11 +296,8 @@ pub fn select(input: ExportInput, opts: &ExportOptions) -> Selection {
         }
         let mut i = i;
         i.campaign_ids.retain(|c| published_campaigns.contains(c));
+        redact_ioc_for_export(&mut i);
         iocs.push(i);
-    }
-    // `redact_for_export`, in place.
-    for i in &mut iocs {
-        i.enrichment = export_refs(&i.enrichment);
     }
     iocs.sort_by(|a, b| {
         (a.first_seen, a.ioc_type, &a.value).cmp(&(b.first_seen, b.ioc_type, &b.value))

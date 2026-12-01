@@ -200,6 +200,9 @@ async fn create(
         }
     }
 
+    let now = (state.clock)();
+    let expires_at = now + lifetime * 1000;
+    let params = runnable_params(entry, 1, expires_at)?;
     check_rate(
         &state,
         &who,
@@ -215,7 +218,6 @@ async fn create(
         ));
     }
 
-    let now = (state.clock)();
     let decoy = Decoy {
         id: (state.ids)(),
         tenant_id: who.tenant_id.clone(),
@@ -227,7 +229,7 @@ async fn create(
         generation: 1,
         created_at: now,
         updated_at: now,
-        expires_at: now + lifetime * 1000,
+        expires_at,
         created_by: who.id.clone(),
         dry_run: false,
     };
@@ -243,7 +245,7 @@ async fn create(
         created_at: now,
         expires_at: now + state.limits.job_ttl_secs * 1000,
         status: "queued".into(),
-        params: Some(decoy_params(entry, decoy.generation, decoy.expires_at)),
+        params: Some(params),
         leased_until: None,
     };
     state.store.create_decoy(decoy.clone(), job.clone()).await?;
@@ -406,6 +408,14 @@ async fn action(
         .get_decoy(&who.tenant_id, id)
         .await?
         .ok_or_else(|| ApiError::not_found("decoy"))?;
+    if matches!(job_kind, "decoy.rotate" | "decoy.reset")
+        && decoy.state == DecoyState::Failed
+        && state.store.rejected_create(&who.tenant_id, id).await?
+    {
+        return Err(ApiError::conflict(
+            "this launch was rejected; create a new decoy to reserve capacity",
+        ));
+    }
     if !decoy.state.can_transition_to(target) {
         let mut rec = audit_record(&state, &who, job_kind, Some(id), Outcome::Denied);
         rec.reason_code = Some(reason_code_str(&body.reason));
@@ -427,6 +437,20 @@ async fn action(
     .await?;
 
     let now = (state.clock)();
+    let params = if matches!(job_kind, "decoy.rotate" | "decoy.reset") {
+        let entry = state.catalogue.get(&decoy.catalogue_id).ok_or_else(|| {
+            ApiError::unprocessable(
+                "unknown_catalogue_entry",
+                "no catalogue entry for this rebuild",
+            )
+        })?;
+        Some(runnable_params(entry, decoy.generation, decoy.expires_at)?)
+    } else {
+        state
+            .catalogue
+            .get(&decoy.catalogue_id)
+            .map(|e| decoy_params(e, decoy.generation, decoy.expires_at))
+    };
     let job = JobRecord {
         id: (state.ids)(),
         tenant_id: who.tenant_id.clone(),
@@ -439,10 +463,7 @@ async fn action(
         created_at: now,
         expires_at: now + state.limits.job_ttl_secs * 1000,
         status: "queued".into(),
-        params: state
-            .catalogue
-            .get(&decoy.catalogue_id)
-            .map(|e| decoy_params(e, decoy.generation, decoy.expires_at)),
+        params,
         leased_until: None,
     };
     state.store.insert_job(job.clone()).await?;
@@ -462,6 +483,38 @@ async fn action(
             job_kind: job.kind,
         }),
     ))
+}
+
+fn runnable_params(
+    entry: &foiled_core::catalogue::CatalogueEntry,
+    generation: u32,
+    deadline: i64,
+) -> Result<serde_json::Value, ApiError> {
+    let params = decoy_params(entry, generation, deadline);
+    let valid_image = params["image"]
+        .as_str()
+        .and_then(|image| image.split_once("@sha256:"))
+        .is_some_and(|(name, digest)| {
+            !name.is_empty()
+                && !name.contains('@')
+                && !name.chars().any(char::is_whitespace)
+                && digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+    if params["artefact"].is_null()
+        || (matches!(
+            entry.artefact,
+            Some(Artefact::Sandbox(_) | Artefact::Module(_))
+        ) && !valid_image)
+    {
+        return Err(ApiError::unprocessable(
+            "artefact_unavailable",
+            "build and pin this catalogue entry's image before launching it",
+        ));
+    }
+    Ok(params)
 }
 
 fn reason_code_str(r: &Reason) -> String {

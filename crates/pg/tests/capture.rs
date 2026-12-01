@@ -175,13 +175,72 @@ async fn events_after_continues_within_one_millisecond() {
         }))
         .collect();
     insert_events(&c, &events, 1).await.unwrap();
-    let got = foiled_pg::events_after(&c, &tenant, 1_000, "burst-2", 3_000, 10)
-        .await
-        .unwrap();
+    let got = foiled_pg::events_after(
+        &c,
+        &tenant,
+        &foiled_core::capture::EventCursor::of(&events[2]),
+        3_000,
+        10,
+    )
+    .await
+    .unwrap();
     let ids: Vec<&str> = got.iter().map(|e| e.event_id.as_str()).collect();
     assert_eq!(ids, vec!["burst-3", "burst-4", "later"]);
-    let capped = foiled_pg::events_after(&c, &tenant, 1_000, "burst-2", 3_000, 1)
+    let capped = foiled_pg::events_after(
+        &c,
+        &tenant,
+        &foiled_core::capture::EventCursor::of(&events[2]),
+        3_000,
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(capped[0].event_id, "burst-3");
+}
+
+#[tokio::test]
+#[ignore = "needs FOILED_TEST_PG_URL; CI runs it with --include-ignored"]
+async fn cursor_distinguishes_sources_sharing_an_id_and_time() {
+    use foiled_core::capture::EventCursor;
+
+    let c = connect().await;
+    let tenant = format!("tied-page-{}", std::process::id());
+    let mut host = stamped(fixture("http-upload.json"), &tenant);
+    host.event_id = "same.id".into();
+    let mut sensor = host.clone();
+    sensor.source.as_mut().unwrap().kind = SourceKind::Sensor;
+    let mut peer = host.clone();
+    peer.source.as_mut().unwrap().id.push_str("-second");
+    let mut expected = vec![sensor, host, peer];
+    insert_events(&c, &expected, 1).await.unwrap();
+    // Every row exposes the durable disambiguation flag even when paged separately.
+    for event in &mut expected {
+        event.multiple_senders = true;
+    }
+    expected.sort_by(CaptureEvent::cmp_capture_order);
+    let first = events_between(&c, &tenant, 0, i64::MAX, 1).await.unwrap();
+    assert_eq!(first.as_slice(), &expected[..1]);
+    for (i, event) in expected.iter().enumerate() {
+        let pos = EventCursor::of(event);
+        let decoded = EventCursor::decode(&pos.encode()).unwrap();
+        assert_eq!(pos, decoded);
+        let next = foiled_pg::events_after(&c, &tenant, &decoded, i64::MAX, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            next.as_slice(),
+            &expected[i + 1..(i + 2).min(expected.len())]
+        );
+    }
+    assert_eq!(
+        foiled_pg::event_signature(&c, &tenant, 0, i64::MAX)
+            .await
+            .unwrap(),
+        "3:1:3"
+    );
+    let old = EventCursor::decode(&format!("{}.73616d652e6964", expected[0].ts)).unwrap();
+    let replayed = foiled_pg::events_after(&c, &tenant, &old, i64::MAX, 3)
         .await
         .unwrap();
-    assert_eq!(capped[0].event_id, "burst-3");
+    assert_eq!(replayed, expected);
 }

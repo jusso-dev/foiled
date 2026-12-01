@@ -239,6 +239,24 @@ async fn scheduled(event: worker::ScheduledEvent, env: Env, _ctx: worker::Schedu
             return;
         }
     };
+    if let Some(purger) = zone_purger(&env) {
+        use crate::sinks::CachePurger;
+        match store.pending_page_purges(None, 8).await {
+            Ok(rows) => {
+                for (id, slug) in rows {
+                    if purger.purge(crate::sinks::page_paths(&slug)).await.is_err() {
+                        worker::console_error!("public cache purge failed; retained for retry");
+                    } else if let Err(e) = store.finish_page_purge(id).await {
+                        worker::console_error!("public cache purge acknowledgement failed: {e}");
+                    }
+                }
+            }
+            Err(e) => worker::console_error!("read public cache purges: {e}"),
+        }
+    }
+    if let Err(e) = store.drain_job_audits().await {
+        worker::console_warn!("job audit drain: {e}");
+    }
     if event.cron() == PURGE_CRON {
         let now = now_ms();
         match crate::enrichment::purge(&store, now).await {
@@ -1092,6 +1110,10 @@ impl DecoyRow {
 
 #[derive(Deserialize)]
 struct JobRow {
+    #[serde(default)]
+    superseded: i64,
+    #[serde(default)]
+    ack_result: Option<String>,
     id: String,
     tenant_id: String,
     decoy_id: String,
@@ -1259,6 +1281,32 @@ impl JobRow {
 }
 
 impl CfStore {
+    async fn deliver_job_audit(&self, record: &AuditRecord) -> Result<(), StoreError> {
+        self.append_audit(record.clone()).await?;
+        self.db
+            .prepare("UPDATE job_receipts SET audit = NULL WHERE job_id = ?1")
+            .bind(&[opt(record.job_id.as_deref())])
+            .map_err(err)?
+            .run()
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    async fn drain_job_audits(&self) -> Result<(), StoreError> {
+        #[derive(Deserialize)]
+        struct Pending {
+            audit: String,
+        }
+        let rows = self.db.prepare("SELECT audit FROM job_receipts WHERE audit IS NOT NULL ORDER BY completed_at LIMIT 100")
+            .all().await.map_err(err)?.results::<Pending>().map_err(err)?;
+        for row in rows {
+            self.deliver_job_audit(&serde_json::from_str(&row.audit).map_err(err)?)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn pg(&self) -> Result<tokio_postgres::Client, StoreError> {
         let config =
             tokio_postgres::Config::from_str(&self.hyperdrive.connection_string()).map_err(err)?;
@@ -1449,6 +1497,24 @@ impl Store for CfStore {
         })
     }
 
+    fn rejected_create(&self, tenant: &str, decoy: &str) -> StoreFuture<'_, bool> {
+        let args = [s(tenant), s(decoy)];
+        wrap(async move {
+            let row: Option<IdRow> = self
+                .db
+                .prepare(
+                    "SELECT id FROM jobs WHERE tenant_id = ?1 AND decoy_id = ?2
+                AND kind = 'decoy.create' AND status = 'rejected' LIMIT 1",
+                )
+                .bind(&args)
+                .map_err(err)?
+                .first(None)
+                .await
+                .map_err(err)?;
+            Ok(row.is_some())
+        })
+    }
+
     fn insert_job(&self, job: JobRecord) -> StoreFuture<'_, ()> {
         wrap(async move {
             self.db
@@ -1589,13 +1655,6 @@ impl Store for CfStore {
                 .map_err(err)?
                 .results::<JobRow>()
                 .map_err(err)?;
-            self.db
-                .prepare(sql::PLACE_DECOYS)
-                .bind(&[s(&t), s(&h)])
-                .map_err(err)?
-                .run()
-                .await
-                .map_err(err)?;
             rows.sort_by(|a, b| {
                 a.created_at
                     .total_cmp(&b.created_at)
@@ -1605,53 +1664,60 @@ impl Store for CfStore {
         })
     }
 
-    fn finish_job(
+    fn job_for_ack(
         &self,
-        tenant_id: &str,
-        host_id: &str,
-        job_id: &str,
-        status: &str,
-    ) -> StoreFuture<'_, Option<JobRecord>> {
-        let args = [s(tenant_id), s(host_id), s(job_id), s(status)];
+        tenant: &str,
+        host: &str,
+        id: &str,
+    ) -> StoreFuture<'_, Option<crate::store::JobAckState>> {
+        let args = [s(tenant), s(host), s(id)];
         wrap(async move {
             let row: Option<JobRow> = self
                 .db
-                .prepare(sql::finish_job())
+                .prepare(sql::job_for_ack())
                 .bind(&args)
                 .map_err(err)?
                 .first(None)
                 .await
                 .map_err(err)?;
-            Ok(row.map(JobRow::into_record))
+            Ok(row.map(|mut r| crate::store::JobAckState {
+                receipt: r.ack_result.take(),
+                superseded: r.superseded != 0,
+                job: r.into_record(),
+            }))
         })
     }
 
-    fn set_decoy_state(
-        &self,
-        tenant_id: &str,
-        decoy_id: &str,
-        from: DecoyState,
-        to: DecoyState,
-        bump_generation: bool,
-        now: i64,
-    ) -> StoreFuture<'_, bool> {
-        let args = [
-            s(tenant_id),
-            s(decoy_id),
-            s(from.as_str()),
-            s(to.as_str()),
-            n(i64::from(bump_generation)),
-            n(now),
-        ];
+    fn complete_job(&self, c: crate::store::JobCompletion) -> StoreFuture<'_, bool> {
         wrap(async move {
+            let a = &c.audit;
             let row: Option<IdRow> = self
                 .db
-                .prepare(sql::SET_DECOY_STATE)
-                .bind(&args)
+                .prepare(sql::COMPLETE_JOB)
+                .bind(&[
+                    s(&a.tenant_id),
+                    s(&a.actor_id),
+                    opt(a.job_id.as_deref()),
+                    s(&c.result),
+                    s(c.status),
+                    opt(c.target.map(DecoyState::as_str)),
+                    n(i64::from(c.generation)),
+                    n(i64::from(c.dry_run)),
+                    n(a.ts),
+                    s(&serde_json::to_string(a).map_err(err)?),
+                    s(c.expected_state.as_str()),
+                    n(i64::from(c.expected_generation)),
+                ])
                 .map_err(err)?
                 .first(None)
                 .await
                 .map_err(err)?;
+            if row.is_some() {
+                // The receipt already committed. The scheduled drain retries on failure.
+                if let Err(e) = self.deliver_job_audit(a).await {
+                    worker::console_warn!("job audit pending: {e}");
+                }
+            }
             Ok(row.is_some())
         })
     }
@@ -1672,32 +1738,22 @@ impl Store for CfStore {
             n(now),
         ];
         wrap(async move {
-            self.db
+            let heartbeat = self
+                .db
                 .prepare(sql::UPSERT_HEARTBEAT)
                 .bind(&args)
-                .map_err(err)?
-                .run()
-                .await
                 .map_err(err)?;
-            Ok(())
-        })
-    }
-
-    fn set_decoy_dry_run(
-        &self,
-        tenant_id: &str,
-        decoy_id: &str,
-        dry_run: bool,
-    ) -> StoreFuture<'_, ()> {
-        let args = [s(tenant_id), s(decoy_id), n(i64::from(dry_run))];
-        wrap(async move {
-            self.db
-                .prepare(sql::SET_DECOY_DRY_RUN)
-                .bind(&args)
-                .map_err(err)?
-                .run()
-                .await
+            let stops = self
+                .db
+                .prepare(sql::RECORD_DEADLINE_STOPS)
+                .bind(&[
+                    args[0].clone(),
+                    args[1].clone(),
+                    args[2].clone(),
+                    args[4].clone(),
+                ])
                 .map_err(err)?;
+            self.db.batch(vec![heartbeat, stops]).await.map_err(err)?;
             Ok(())
         })
     }
@@ -2495,14 +2551,14 @@ impl Store for CfStore {
     fn events_after(
         &self,
         tenant_id: &str,
-        after: (i64, String),
+        after: foiled_core::capture::EventCursor,
         until: i64,
         limit: usize,
     ) -> StoreFuture<'_, Vec<CaptureEvent>> {
         let t = tenant_id.to_string();
         wrap(async move {
             let client = self.pg().await?;
-            foiled_pg::events_after(&client, &t, after.0, &after.1, until, limit as i64)
+            foiled_pg::events_after(&client, &t, &after, until, limit as i64)
                 .await
                 .map_err(err)
         })
@@ -2765,11 +2821,12 @@ impl Store for CfStore {
         expected: u32,
         action: &str,
         actor_id: &str,
+        page: Option<foiled_core::writeup::PublicPage>,
     ) -> StoreFuture<'_, bool> {
         let (action, actor) = (action.to_string(), actor_id.to_string());
         wrap(async move {
-            let client = self.pg().await?;
-            foiled_pg::update_writeup(&client, &w, expected, &action, &actor)
+            let mut client = self.pg().await?;
+            foiled_pg::update_writeup(&mut client, &w, expected, &action, &actor, page.as_ref())
                 .await
                 .map_err(err)
         })
@@ -2798,28 +2855,23 @@ impl Store for CfStore {
         })
     }
 
-    fn put_public_page(
+    fn pending_page_purges(
         &self,
-        tenant_id: &str,
-        writeup_id: &str,
-        page: foiled_core::writeup::PublicPage,
-    ) -> StoreFuture<'_, bool> {
-        let (t, id) = (tenant_id.to_string(), writeup_id.to_string());
+        slug: Option<String>,
+        limit: usize,
+    ) -> StoreFuture<'_, Vec<(i64, String)>> {
         wrap(async move {
             let client = self.pg().await?;
-            foiled_pg::put_public_page(&client, &t, &id, &page)
+            foiled_pg::pending_page_purges(&client, slug.as_deref(), limit as i64)
                 .await
                 .map_err(err)
         })
     }
 
-    fn remove_public_page(&self, tenant_id: &str, writeup_id: &str) -> StoreFuture<'_, ()> {
-        let (t, id) = (tenant_id.to_string(), writeup_id.to_string());
+    fn finish_page_purge(&self, id: i64) -> StoreFuture<'_, ()> {
         wrap(async move {
             let client = self.pg().await?;
-            foiled_pg::remove_public_page(&client, &t, &id)
-                .await
-                .map_err(err)
+            foiled_pg::finish_page_purge(&client, id).await.map_err(err)
         })
     }
 

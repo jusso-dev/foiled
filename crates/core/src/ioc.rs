@@ -232,6 +232,9 @@ pub struct Ioc {
     pub catalogue_ids: Vec<String>,
     /// Up to [`MAX_EVENT_REFS`] event ids, oldest first.
     pub event_ids: Vec<String>,
+    /// Source-qualified evidence, in the same order as the legacy event IDs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_refs: Vec<crate::capture::EventRef>,
     /// `channel:field` pairs the value was read from.
     pub extracted_from: Vec<String>,
     pub enrichment: Vec<EnrichmentRef>,
@@ -377,7 +380,7 @@ struct Candidate {
     redacted: bool,
     role: IocRole,
     field: String,
-    events: Vec<(i64, String)>,
+    events: Vec<(i64, crate::capture::EventRef)>,
     fingerprint: Option<FingerprintDetail>,
 }
 
@@ -614,7 +617,7 @@ impl Sink<'_> {
             redacted,
             role,
             field: format!("{}:{field}", self.e.channel.as_str()),
-            events: vec![(self.e.ts, self.e.event_id.clone())],
+            events: vec![(self.e.ts, self.e.event_ref())],
             fingerprint: None,
         });
     }
@@ -1226,7 +1229,7 @@ fn fingerprint(a: &Attempt, mine: &[&CaptureEvent]) -> Option<Candidate> {
     // An event's own steps keep their order (a hook, then its commands).
     keyed.sort_by(|x, y| (x.0, x.1, &x.2).cmp(&(y.0, y.1, &y.2)));
     let mut steps: Vec<String> = Vec::new();
-    let mut events: Vec<(i64, String)> = Vec::new();
+    let mut events: Vec<(i64, crate::capture::EventRef)> = Vec::new();
     'outer: for (ts, _, event_steps, e) in keyed {
         for s in event_steps {
             if steps.last() != Some(&s) {
@@ -1236,7 +1239,7 @@ fn fingerprint(a: &Attempt, mine: &[&CaptureEvent]) -> Option<Candidate> {
                 steps.push(s);
             }
         }
-        events.push((ts, e.event_id.clone()));
+        events.push((ts, e.event_ref()));
     }
     if steps.len() < 2 {
         return None;
@@ -1268,7 +1271,7 @@ struct Acc {
     first_seen: i64,
     last_seen: i64,
     first_attempt: String,
-    events: BTreeSet<(i64, String)>,
+    events: BTreeSet<(i64, crate::capture::EventRef)>,
     attempts: BTreeSet<String>,
     campaigns: BTreeSet<String>,
     decoys: BTreeSet<String>,
@@ -1482,8 +1485,7 @@ pub fn extract(
     cfg: &ConfidenceConfig,
     opts: ExtractOptions,
 ) -> Extraction {
-    let by_id: BTreeMap<&str, &CaptureEvent> =
-        events.iter().map(|e| (e.event_id.as_str(), e)).collect();
+    let by_id = crate::attempt::EventIndex::new(events);
     let attempt_index: BTreeMap<&str, AttemptEvidence> = attempts
         .iter()
         .map(|a| (a.attempt_id.as_str(), AttemptEvidence::of(a)))
@@ -1492,11 +1494,7 @@ pub fn extract(
     let mut per_attempt = Vec::new();
 
     for a in attempts {
-        let mut mine: Vec<&CaptureEvent> = a
-            .event_ids
-            .iter()
-            .filter_map(|id| by_id.get(id.as_str()).copied())
-            .collect();
+        let mut mine: Vec<&CaptureEvent> = by_id.for_attempt(a);
         mine.sort_by(|x, y| (x.ts, &x.event_id).cmp(&(y.ts, &y.event_id)));
         mine.dedup_by(|x, y| x.event_id == y.event_id);
 
@@ -1571,6 +1569,12 @@ pub fn extract(
             };
             let confidence = confidence(cfg, &id, &acc, &attempt_index);
             let display = defang(acc.ty, &acc.value);
+            let event_refs: Vec<_> = acc
+                .events
+                .into_iter()
+                .take(MAX_EVENT_REFS)
+                .map(|(_, r)| r)
+                .collect();
             Ioc {
                 ioc_id: id,
                 ioc_type: acc.ty,
@@ -1587,12 +1591,8 @@ pub fn extract(
                 campaign_ids: acc.campaigns.into_iter().collect(),
                 decoy_ids: acc.decoys.into_iter().collect(),
                 catalogue_ids: acc.catalogues.into_iter().collect(),
-                event_ids: acc
-                    .events
-                    .into_iter()
-                    .take(MAX_EVENT_REFS)
-                    .map(|(_, id)| id)
-                    .collect(),
+                event_ids: event_refs.iter().map(|r| r.event_id.clone()).collect(),
+                event_refs,
                 extracted_from: acc.fields.into_iter().collect(),
                 enrichment: vec![],
                 fingerprint: acc.fingerprint,
@@ -1718,18 +1718,16 @@ pub fn export_refs(refs: &[EnrichmentRef]) -> Vec<EnrichmentRef> {
         .collect()
 }
 
-/// IOCs as they may leave the operator's console (#13, #35, #37): enrichment
-/// refs pass through [`export_refs`]. Everything else is already observed by
-/// Foiled's own decoys. The CSV export uses the same guard on its ASN
-/// columns.
+pub(crate) fn redact_ioc_for_export(ioc: &mut Ioc) {
+    ioc.enrichment = export_refs(&ioc.enrichment);
+    ioc.event_refs.clear();
+}
+
+/// Strip authenticated sender IDs and restricted enrichment before sharing.
 pub fn redact_for_export(iocs: &[Ioc]) -> Vec<Ioc> {
-    iocs.iter()
-        .cloned()
-        .map(|mut i| {
-            i.enrichment = export_refs(&i.enrichment);
-            i
-        })
-        .collect()
+    let mut out = iocs.to_vec();
+    out.iter_mut().for_each(redact_ioc_for_export);
+    out
 }
 
 #[cfg(test)]
@@ -1780,6 +1778,77 @@ mod tests {
             .filter(|i| i.ioc_type == ty)
             .map(|i| i.value.as_str())
             .collect()
+    }
+
+    #[test]
+    fn evidence_is_scoped_even_when_senders_reuse_event_ids_and_timestamps() {
+        let mut left = ev(
+            "e1",
+            T0,
+            "application",
+            "203.0.113.7",
+            json!({"path": "/left"}),
+        );
+        left["source"] = json!({"kind":"sensor","id":"a"});
+        let mut right = ev(
+            "e1",
+            T0,
+            "application",
+            "198.51.100.12",
+            json!({"path": "/right"}),
+        );
+        right["source"] = json!({"kind":"sensor","id":"b"});
+        right["decoy_id"] = json!("d2");
+        let events = parse(vec![right, left]);
+        let extra = ExtraSignals::from([(
+            events[0].event_ref(),
+            vec![crate::attempt::StateSignal::Matcher],
+        )]);
+        let attempts = build(&events, DEFAULT_IDLE_GAP_MS, &extra);
+        let x = extract(
+            &attempts,
+            &events,
+            &ConfidenceConfig::default(),
+            ExtractOptions::default(),
+        );
+        assert_eq!(attempts.len(), 2);
+        for e in &events {
+            let a = attempts.iter().find(|a| a.source == e.source).unwrap();
+            assert_eq!(a.state == AttemptState::Exploit, e.decoy_id == "d2");
+            let timeline = crate::timeline::build_timeline(a, &events);
+            assert_eq!(timeline.entries.len(), 1);
+            assert_eq!(&timeline.entries[0].event, e);
+            let ip = x.iocs.iter().find(|ioc| ioc.value == e.src.ip).unwrap();
+            assert_eq!(
+                ip.attempt_ids.as_slice(),
+                std::slice::from_ref(&a.attempt_id)
+            );
+            assert_eq!(ip.event_refs, [e.event_ref()]);
+        }
+        let mut same_ip = events;
+        same_ip[0].src.ip = same_ip[1].src.ip.clone();
+        // The same decoy and source IP also make the old attempt ID ambiguous.
+        same_ip[0].decoy_id = same_ip[1].decoy_id.clone();
+        let legacy_id = run(&same_ip[..1], ExtractOptions::default())
+            .0
+            .remove(0)
+            .attempt_id;
+        let (attempts, x) = run(&same_ip, ExtractOptions::default());
+        assert_ne!(attempts[0].attempt_id, attempts[1].attempt_id);
+        assert!(attempts.iter().all(|a| a.attempt_id != legacy_id));
+        for e in &mut same_ip {
+            e.multiple_senders = true;
+            let page = run(std::slice::from_ref(e), ExtractOptions::default()).0;
+            let full = attempts.iter().find(|a| a.source == e.source).unwrap();
+            assert_eq!(page[0].attempt_id, full.attempt_id);
+        }
+        let ip = x
+            .iocs
+            .iter()
+            .find(|ioc| ioc.value == same_ip[0].src.ip)
+            .unwrap();
+        assert_eq!(ip.sightings, 2);
+        assert_eq!(ip.event_refs.len(), 2);
     }
 
     #[test]
@@ -2126,6 +2195,8 @@ mod tests {
         assert!(!e[0].shareable);
         assert_eq!(e[1].value, json!("Example\\u{202e}Hosting"));
         let out = redact_for_export(&x.iocs);
+        assert!(!x.iocs[0].event_refs.is_empty());
+        assert!(out[0].event_refs.is_empty());
         assert_eq!(out[0].enrichment.len(), 1);
         assert_eq!(out[0].enrichment[0].provider, "team_asn");
     }

@@ -109,7 +109,7 @@ async fn review_states_accept_every_kind_and_status() {
 #[tokio::test]
 #[ignore = "needs FOILED_TEST_PG_URL; CI runs it with --include-ignored"]
 async fn writeups_are_versioned_and_pages_are_slug_guarded() {
-    let c = connect().await;
+    let mut c = connect().await;
     let t = tenant("wu");
     let slug = format!("page-{}", std::process::id());
     let mut w = writeup(&t, "a", &slug);
@@ -129,12 +129,14 @@ async fn writeups_are_versioned_and_pages_are_slug_guarded() {
     w.status = WriteUpStatus::Review;
     w.updated_at = 2;
     assert!(
-        update_writeup(&c, &w, old, "transition.review", "a1")
+        update_writeup(&mut c, &w, old, "transition.review", "a1", None)
             .await
             .unwrap()
     );
     assert!(
-        !update_writeup(&c, &w, old, "edit", "a1").await.unwrap(),
+        !update_writeup(&mut c, &w, old, "edit", "a1", None)
+            .await
+            .unwrap(),
         "stale"
     );
     let v = writeup_versions(&c, &t, &w.writeup_id).await.unwrap();
@@ -159,23 +161,53 @@ async fn writeups_are_versioned_and_pages_are_slug_guarded() {
         .is_err()
     );
 
+    w.version = 3;
+    w.status = WriteUpStatus::Published;
     let page = foiled_core::writeup::public_page(&w, &PageFacts::default(), 100);
-    assert!(put_public_page(&c, &t, &w.writeup_id, &page).await.unwrap());
-    let other = writeup(&t, "b", &slug);
     assert!(
-        !put_public_page(&c, &t, &other.writeup_id, &page)
-            .await
-            .unwrap(),
-        "slug taken"
+        update_writeup(
+            &mut c,
+            &w,
+            2,
+            "transition.published",
+            "publisher",
+            Some(&page)
+        )
+        .await
+        .unwrap()
     );
-    // An older snapshot never replaces a newer one.
-    let mut stale = page.clone();
-    stale.version = 1;
-    stale.title = "stale".into();
+    let first_purge = pending_page_purges(&c, Some(&slug), 1).await.unwrap()[0].0;
+    let mut other = writeup(&t, "b", &slug);
+    insert_writeup(&c, &other, "other").await.unwrap();
+    other.version += 1;
+    other.status = WriteUpStatus::Published;
+    let other_page = foiled_core::writeup::public_page(&other, &PageFacts::default(), 100);
     assert!(
-        put_public_page(&c, &t, &w.writeup_id, &stale)
+        !update_writeup(
+            &mut c,
+            &other,
+            1,
+            "transition.published",
+            "publisher",
+            Some(&other_page)
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        get_writeup(&c, &t, &other.writeup_id)
             .await
             .unwrap()
+            .unwrap()
+            .version,
+        1
+    );
+    assert_eq!(
+        writeup_versions(&c, &t, &other.writeup_id)
+            .await
+            .unwrap()
+            .len(),
+        1
     );
     assert_eq!(
         public_page(&c, &slug, 100).await.unwrap(),
@@ -197,8 +229,40 @@ async fn writeups_are_versioned_and_pages_are_slug_guarded() {
             .iter()
             .any(|p| p.slug == slug)
     );
-    remove_public_page(&c, &t, &w.writeup_id).await.unwrap();
+    w.version += 1;
+    w.status = WriteUpStatus::Withdrawn;
+    assert!(
+        update_writeup(&mut c, &w, 3, "transition.withdrawn", "publisher", None)
+            .await
+            .unwrap()
+    );
     assert_eq!(public_page(&c, &slug, 100).await.unwrap(), None);
+    // An old Worker resuming after withdrawal cannot recreate the snapshot.
+    assert!(
+        c.execute(
+            "INSERT INTO public_pages (slug,tenant_id,writeup_id,version,visible_from,page)
+                       VALUES ($1,$2,$3,3,100,$4)",
+            &[
+                &slug,
+                &t,
+                &w.writeup_id,
+                &serde_json::to_value(&page).unwrap()
+            ]
+        )
+        .await
+        .is_err()
+    );
+    finish_page_purge(&c, first_purge).await.unwrap();
+    let remaining = pending_page_purges(&c, Some(&slug), 1).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_ne!(remaining[0].0, first_purge);
+    finish_page_purge(&c, remaining[0].0).await.unwrap();
+    assert!(
+        pending_page_purges(&c, Some(&slug), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

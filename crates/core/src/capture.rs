@@ -75,16 +75,119 @@ pub struct Endpoint {
     pub port: Option<u16>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
     Host,
     Sensor,
 }
 
+impl SourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Sensor => "sensor",
+        }
+    }
+}
+
+/// Tenant-local identity assigned by capture storage. Older offline fixtures have no source.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EventRef {
+    pub event_id: String,
+    pub source: Option<Source>,
+}
+
+/// A position in the order shared by capture stores and export clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventCursor {
+    pub ts: i64,
+    pub event_id: String,
+    pub kind: Option<SourceKind>,
+    pub sender_fingerprint: Option<[u8; 32]>,
+    pub legacy: bool,
+}
+
+impl EventCursor {
+    pub fn of(event: &CaptureEvent) -> Self {
+        Self {
+            ts: event.ts,
+            event_id: event.event_id.clone(),
+            kind: event.source.as_ref().map(|s| s.kind),
+            sender_fingerprint: event.sender_fingerprint(),
+            legacy: false,
+        }
+    }
+
+    pub fn precedes(&self, e: &CaptureEvent) -> bool {
+        let position = (e.ts, &e.event_id).cmp(&(self.ts, &self.event_id));
+        if position.is_eq() {
+            self.legacy
+                || (e.source.as_ref().map(|s| s.kind), e.sender_fingerprint())
+                    > (self.kind, self.sender_fingerprint)
+        } else {
+            position.is_gt()
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        let id = hex::encode(&self.event_id);
+        let kind = self.kind.map_or("", SourceKind::as_str);
+        let sender = self.sender_fingerprint.map(hex::encode).unwrap_or_default();
+        format!("v2.{}.{id}.{kind}.{sender}", self.ts)
+    }
+
+    pub fn decode(s: &str) -> Option<Self> {
+        fn string(encoded: &str) -> Option<String> {
+            String::from_utf8(hex::decode(encoded).ok()?).ok()
+        }
+        if s.len() > 2 * MAX_EVENT_BYTES + 100 {
+            return None;
+        }
+        if let Some(tail) = s.strip_prefix("v2.") {
+            let mut parts = tail.split('.');
+            let ts = parts.next()?.parse().ok()?;
+            let event_id = string(parts.next()?)?;
+            let kind = parts.next()?;
+            let digest = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            let (kind, sender_fingerprint) = match kind {
+                "" if digest.is_empty() => (None, None),
+                "host" | "sensor" => (
+                    Some(if kind == "host" {
+                        SourceKind::Host
+                    } else {
+                        SourceKind::Sensor
+                    }),
+                    Some(hex::decode(digest).ok()?.try_into().ok()?),
+                ),
+                _ => return None,
+            };
+            Some(Self {
+                ts,
+                event_id,
+                kind,
+                sender_fingerprint,
+                legacy: false,
+            })
+        } else {
+            let (ts, id) = s.split_once('.')?;
+            Some(Self {
+                ts: ts.parse().ok()?,
+                event_id: string(id)?,
+                kind: None,
+                sender_fingerprint: None,
+                legacy: true,
+            })
+        }
+    }
+}
+
 /// Who sent the event. Always set by the ingest API from the client
 /// certificate, never trusted from the body.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     pub kind: SourceKind,
@@ -127,6 +230,10 @@ pub struct HookEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureEvent {
+    /// Derived by evidence storage from the history of authenticated senders.
+    /// Never accepted from the network or persisted in the raw envelope.
+    #[serde(skip)]
+    pub multiple_senders: bool,
     pub event_id: String,
     /// Unix milliseconds when the event happened on the host.
     pub ts: i64,
@@ -194,6 +301,37 @@ fn is_ip(s: &str) -> bool {
 }
 
 impl CaptureEvent {
+    pub fn event_ref(&self) -> EventRef {
+        EventRef {
+            event_id: self.event_id.clone(),
+            source: self.source.clone(),
+        }
+    }
+
+    fn sender_fingerprint(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let source = self.source.as_ref()?;
+        let mut h = Sha256::new();
+        h.update(self.tenant_id.as_deref().unwrap_or_default().as_bytes());
+        h.update([0]);
+        h.update(source.id.as_bytes());
+        Some(h.finalize().into())
+    }
+
+    pub fn cmp_capture_order(&self, other: &Self) -> std::cmp::Ordering {
+        (
+            self.ts,
+            &self.event_id,
+            self.source.as_ref().map(|s| s.kind),
+        )
+            .cmp(&(
+                other.ts,
+                &other.event_id,
+                other.source.as_ref().map(|s| s.kind),
+            ))
+            .then_with(|| self.sender_fingerprint().cmp(&other.sender_fingerprint()))
+    }
+
     /// Checks the schema cannot express. `now_ms` bounds the timestamp.
     pub fn problems(&self, now_ms: i64) -> Vec<EventProblem> {
         let mut out = Vec::new();

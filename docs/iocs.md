@@ -50,7 +50,7 @@ The contract is [`schemas/ioc.schema.json`](../schemas/ioc.schema.json). The cod
 | `sightings` | Capture events the value was seen in; attempts, for a behaviour fingerprint. |
 | `attempt_ids`, `campaign_ids` | The attempts (#25) and campaigns ([campaigns.md](campaigns.md), #33) it was seen in. |
 | `decoy_ids`, `catalogue_ids` | Where it was seen. |
-| `event_ids` | Up to 32 capture event ids, oldest first. |
+| `event_ids`, `event_refs` | Up to 32 capture event IDs, oldest first. Operator responses pair each ID with its authenticated sender in `event_refs`. Shareable exports omit those sender references. |
 | `extracted_from` | `channel:field` pairs the value was read from, for example `egress:data.host` or `hook:hook.cmd_lines`. |
 | `enrichment` | ASN and country context for addresses ([below](#asn-context)). |
 | `fingerprint` | Only on `behaviour_fingerprint`: the format version and the normalised steps that were hashed. |

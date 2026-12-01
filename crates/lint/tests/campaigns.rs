@@ -73,7 +73,7 @@ fn run(name: &str, actions: &[CampaignAction]) -> Fixture {
     let mut extra = ExtraSignals::new();
     for m in &rules.matchers {
         for e in events.iter().filter(|e| m.matches(e)) {
-            extra.insert(e.event_id.clone(), vec![StateSignal::Matcher]);
+            extra.insert(e.event_ref(), vec![StateSignal::Matcher]);
         }
     }
     let mut attempts = build(&events, DEFAULT_IDLE_GAP_MS, &extra);
