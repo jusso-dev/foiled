@@ -393,7 +393,7 @@ async fn edit(
     w.updated_at = (state.clock)();
     if !state
         .store
-        .update_writeup(w.clone(), expected, "edit", &who.id)
+        .update_writeup(w.clone(), expected, "edit", &who.id, None)
         .await?
     {
         return Err(ApiError::conflict(
@@ -488,10 +488,9 @@ pub(crate) async fn transition(
     }
     let from = w.status;
     let to = body.to;
-    // Withdrawing a withdrawn write-up retries the page removal and purge,
-    // in case an earlier withdrawal could not finish them.
+    // Repeating a withdrawal always retries cache invalidation.
     if from == WriteUpStatus::Withdrawn && to == WriteUpStatus::Withdrawn {
-        let purge_failed = take_down(state, &w).await?;
+        let purge_failed = purge_slug(state, &w.slug).await.is_err();
         let mut rec = audit_record(state, who, "writeup.withdrawn", Some(id), Outcome::Accepted);
         rec.detail = serde_json::json!({
             "retry": true,
@@ -590,13 +589,6 @@ pub(crate) async fn transition(
             page = Some(built);
         }
         (WriteUpStatus::Published, WriteUpStatus::Withdrawn) => {
-            // The page comes down before the status changes: if removing it
-            // fails, the write-up stays published and the withdrawal can be
-            // retried. After the status change it is removed again and purged.
-            state
-                .store
-                .remove_public_page(&w.tenant_id, &w.writeup_id)
-                .await?;
             w.withdrawn_at = Some(now);
         }
         _ => unreachable!("checked by transition_allowed"),
@@ -605,80 +597,16 @@ pub(crate) async fn transition(
     w.version = expected + 1;
     w.updated_at = now;
     let action = format!("transition.{}", to.as_str());
-    // The version check comes first: a request that loses a race changes
-    // nothing, and never touches the winner's public page.
     if !state
         .store
-        .update_writeup(w.clone(), expected, &action, &who.id)
+        .update_writeup(w.clone(), expected, &action, &who.id, page)
         .await?
     {
         return Err(ApiError::conflict(
-            "the write-up changed while you acted on it; read it again",
+            "the write-up changed or its public slug is occupied; refresh before retrying",
         ));
     }
-    let mut purge_failed = false;
-    if let Some(page) = page {
-        // Pages are written by version, so a stale write never replaces a
-        // newer one. A slug held by another write-up undoes the publish.
-        if !state
-            .store
-            .put_public_page(&w.tenant_id, &w.writeup_id, page)
-            .await?
-        {
-            let mut back = w.clone();
-            back.status = WriteUpStatus::Approved;
-            back.published_at = None;
-            back.version = w.version + 1;
-            back.updated_at = now;
-            let reverted = state
-                .store
-                .update_writeup(back, w.version, "revert.publish", &who.id)
-                .await;
-            if !matches!(reverted, Ok(true)) {
-                // Published with no page: say so, audit it, and leave the
-                // operator to withdraw it.
-                let mut rec = audit_record(
-                    state,
-                    who,
-                    "writeup.publish_revert_failed",
-                    Some(id),
-                    Outcome::Failed,
-                );
-                rec.detail = serde_json::json!({ "slug": w.slug, "version": w.version });
-                state.store.append_audit(rec).await?;
-                return Err(ApiError::new(
-                    http::StatusCode::CONFLICT,
-                    "publish_incomplete",
-                    "another published write-up already uses this slug, and this write-up could \
-                     not be put back to approved; it has no public page: withdraw it",
-                ));
-            }
-            return Err(ApiError::conflict(
-                "another published write-up already uses this slug",
-            ));
-        }
-        // A withdrawal can land between the status change above and the
-        // page write. It takes the page down again after its own status
-        // change; this catches a page written after that.
-        if load(state, &w.tenant_id, &w.writeup_id).await?.status != WriteUpStatus::Published {
-            take_down(state, &w).await?;
-            return Err(ApiError::conflict(
-                "the write-up was withdrawn while it was being published",
-            ));
-        }
-    }
-    if to == WriteUpStatus::Withdrawn {
-        // Again after the status change, in case a publish racing this one
-        // wrote its page after the first removal.
-        purge_failed = take_down(state, &w).await?;
-    }
-    if to == WriteUpStatus::Published {
-        purge_failed = state
-            .cache_purger
-            .purge(crate::sinks::page_paths(&w.slug))
-            .await
-            .is_err();
-    }
+    let purge_failed = publishing && purge_slug(state, &w.slug).await.is_err();
     let mut rec = audit_record(
         state,
         who,
@@ -698,18 +626,24 @@ pub(crate) async fn transition(
     Ok(w)
 }
 
-/// Remove a write-up's public page and purge its URLs. Returns whether the
-/// purge failed (the page itself is gone either way, or this errors).
-async fn take_down(state: &AppState, w: &WriteUp) -> Result<bool, ApiError> {
-    state
+/// Purge immediately after commit. A failure leaves the transactional
+/// outbox entry available to the scheduled retry. Repeated withdrawal
+/// explicitly purges again even after the original request succeeded.
+async fn purge_slug(state: &AppState, slug: &str) -> Result<(), ()> {
+    let pending = state
         .store
-        .remove_public_page(&w.tenant_id, &w.writeup_id)
-        .await?;
-    Ok(state
-        .cache_purger
-        .purge(crate::sinks::page_paths(&w.slug))
+        .pending_page_purges(Some(slug.to_owned()), 1)
         .await
-        .is_err())
+        .map_err(|_| ())?;
+    state
+        .cache_purger
+        .purge(crate::sinks::page_paths(slug))
+        .await
+        .map_err(|_| ())?;
+    if let Some((id, _)) = pending.first() {
+        state.store.finish_page_purge(*id).await.map_err(|_| ())?;
+    }
+    Ok(())
 }
 
 /// Who may not be the second reviewer: the author, and anyone who

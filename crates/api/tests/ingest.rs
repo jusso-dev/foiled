@@ -1,5 +1,8 @@
 //! Evidence ingest and upload URL contract tests.
 
+#[path = "common/pinned_demo.rs"]
+mod pinned_demo;
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -78,6 +81,7 @@ async fn harness() -> H {
         });
     }
     let mut state = AppState::new(store.clone(), Arc::new(|| NOW));
+    pinned_demo::install(&mut state);
     // Create a decoy through the API, then assign it to host-1.
     let req = Request::post("/v0/decoys")
         .header("authorization", format!("Bearer fo_admin1.{SECRET}"))

@@ -35,6 +35,85 @@
     "rds-10",
     "rds-11"
   ],
+  "event_refs": [
+    {
+      "event_id": "rds-01",
+      "source": {
+        "id": "host-1",
+        "kind": "host"
+      }
+    },
+    {
+      "event_id": "rds-02",
+      "source": {
+        "id": "host-1",
+        "kind": "host"
+      }
+    },
+    {
+      "event_id": "rds-03",
+      "source": {
+        "id": "host-1",
+        "kind": "host"
+      }
+    },
+    {
+      "event_id": "rds-04",
+      "source": {
+        "id": "host-1",
+        "kind": "host"
+      }
+    },
+    {
+      "event_id": "rds-05",
+      "source": {
+        "id": "host-1",
+        "kind": "host"
+      }
+    },
+    {
+      "event_id": "rds-06",
+      "source": {
+        "id": "host-1",
+        "kind": "host"
+      }
+    },
+    {
+      "event_id": "rds-07",
+      "source": {
+        "id": "host-1",
+        "kind": "host"
+      }
+    },
+    {
+      "event_id": "rds-08",
+      "source": {
+        "id": "host-1",
+        "kind": "host"
+      }
+    },
+    {
+      "event_id": "rds-09",
+      "source": {
+        "id": "host-1",
+        "kind": "host"
+      }
+    },
+    {
+      "event_id": "rds-10",
+      "source": {
+        "id": "host-1",
+        "kind": "host"
+      }
+    },
+    {
+      "event_id": "rds-11",
+      "source": {
+        "id": "host-1",
+        "kind": "host"
+      }
+    }
+  ],
   "extracted_from": [
     "attempt:steps"
   ],

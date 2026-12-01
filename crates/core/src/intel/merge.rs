@@ -198,6 +198,7 @@ impl IocContribution {
             decoy_ids: self.decoy_ids.iter().cloned().collect(),
             catalogue_ids: self.catalogue_ids.iter().cloned().collect(),
             event_ids: vec![],
+            event_refs: vec![],
             extracted_from: self.extracted_from.iter().cloned().collect(),
             enrichment: vec![],
             fingerprint: self.fingerprint.clone(),

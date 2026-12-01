@@ -11,6 +11,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/d1/0005_enrich_consumer.sql"),
     include_str!("../../../migrations/d1/0006_sandbox_runtime.sql"),
     include_str!("../../../migrations/d1/0007_pending_actions.sql"),
+    include_str!("../../../migrations/d1/0008_job_receipts.sql"),
 ];
 
 pub const TOKEN_BY_ID: &str = "SELECT id, tenant_id, role, scopes, secret_sha256, expires_at, revoked, \
@@ -119,7 +120,9 @@ pub const CURSOR_POSITION: &str =
     "SELECT created_at, id FROM decoys WHERE tenant_id = ?1 AND id = ?2";
 
 pub const COUNT_LIVE_DECOYS: &str =
-    "SELECT COUNT(*) AS n FROM decoys WHERE tenant_id = ?1 AND state != 'destroyed'";
+    "SELECT COUNT(*) AS n FROM decoys WHERE tenant_id = ?1 AND state != 'destroyed'
+      AND NOT (state = 'failed' AND EXISTS (SELECT 1 FROM jobs WHERE decoy_id = decoys.id
+          AND kind = 'decoy.create' AND status = 'rejected'))";
 
 pub const INSERT_JOB: &str = "INSERT INTO jobs (id, tenant_id, decoy_id, host_id, kind, reason_code, reason_text, \
      idempotency_key, created_at, expires_at, status, params, leased_until) \
@@ -138,7 +141,11 @@ pub fn job_by_idempotency_key() -> String {
 pub fn lease_jobs() -> String {
     format!(
         "UPDATE jobs SET host_id = ?2, status = 'leased', leased_until = ?3 + ?4 \
-         WHERE id IN (SELECT id FROM jobs WHERE tenant_id = ?1 \
+         WHERE id IN (SELECT j.id FROM jobs j WHERE j.tenant_id = ?1
+             AND EXISTS (SELECT 1 FROM decoys d WHERE d.id = j.decoy_id AND (d.host_id IS NULL OR d.host_id = ?2))
+             AND NOT EXISTS (SELECT 1 FROM jobs earlier WHERE earlier.decoy_id = j.decoy_id
+                 AND earlier.status IN ('queued','leased') AND earlier.expires_at > ?3
+                 AND earlier.queue_seq < j.queue_seq) \
              AND ((host_id IS NULL AND ?6 = 1) OR host_id = ?2) \
              AND (status = 'queued' OR (status = 'leased' AND leased_until <= ?3)) \
              AND expires_at > ?3 \
@@ -147,28 +154,30 @@ pub fn lease_jobs() -> String {
     )
 }
 
-/// After a lease, place unplaced decoys on the host that took their jobs.
-pub const PLACE_DECOYS: &str = "UPDATE decoys SET host_id = ?2 \
-     WHERE tenant_id = ?1 AND host_id IS NULL AND id IN \
-     (SELECT decoy_id FROM jobs WHERE tenant_id = ?1 AND host_id = ?2 AND status = 'leased')";
-
-/// `?1` tenant, `?2` host, `?3` job id, `?4` final status.
-pub fn finish_job() -> String {
-    format!(
-        "UPDATE jobs SET status = ?4, leased_until = NULL \
-         WHERE tenant_id = ?1 AND host_id = ?2 AND id = ?3 AND status = 'leased' \
-         RETURNING {JOB_COLUMNS}"
-    )
+pub fn job_for_ack() -> String {
+    format!("SELECT {JOB_COLUMNS}, (SELECT result FROM job_receipts WHERE job_id = jobs.id) AS ack_result,
+        (SELECT applied_job_seq > jobs.queue_seq FROM decoys WHERE decoys.id = jobs.decoy_id) AS superseded
+        FROM jobs WHERE tenant_id = ?1 AND host_id = ?2 AND id = ?3")
 }
 
-/// Compare-and-set. `?3` expected state, `?4` new state, `?5` generation
-/// increment (0 or 1), `?6` now.
-pub const SET_DECOY_STATE: &str = "UPDATE decoys SET state = ?4, generation = generation + ?5, updated_at = ?6 \
-     WHERE tenant_id = ?1 AND id = ?2 AND state = ?3 RETURNING id";
+pub const COMPLETE_JOB: &str = "INSERT INTO job_receipts
+    (job_id, result, status, target_state, generation, dry_run, completed_at, audit)
+    SELECT j.id, ?4, ?5, CASE WHEN j.queue_seq > d.applied_job_seq THEN ?6 END, ?7, ?8, ?9, ?10
+    FROM jobs j JOIN decoys d ON d.id = j.decoy_id
+    WHERE j.tenant_id = ?1 AND j.host_id = ?2 AND j.id = ?3 AND j.status = 'leased'
+      AND d.tenant_id = j.tenant_id AND d.host_id = j.host_id AND d.state = ?11 AND d.generation = ?12
+    RETURNING job_id AS id";
 
-/// `?3` 1 when the host ran the job on the recording runtime, else 0.
-pub const SET_DECOY_DRY_RUN: &str =
-    "UPDATE decoys SET dry_run = ?3 WHERE tenant_id = ?1 AND id = ?2";
+/// Keep a confirmed deadline stop across a late create/rebuild acknowledgement.
+pub const RECORD_DEADLINE_STOPS: &str = "WITH reports AS (
+    SELECT json_extract(value, '$.decoy_id') AS id, max(json_extract(value, '$.generation')) AS gen
+    FROM json_each(?3, '$.deadline_stops') GROUP BY 1)
+    UPDATE decoys AS d SET deadline_stopped_generation = max(deadline_stopped_generation, reports.gen),
+      state = CASE WHEN generation = reports.gen AND state IN ('healthy','starting') THEN 'stopped' ELSE state END,
+      updated_at = ?4 FROM reports WHERE d.id = reports.id AND d.tenant_id = ?1 AND d.host_id = ?2
+      AND (generation = reports.gen OR EXISTS (SELECT 1 FROM jobs j WHERE j.decoy_id = d.id AND j.host_id = ?2
+        AND j.status = 'leased' AND j.kind IN ('decoy.create','decoy.rotate','decoy.reset')
+        AND json_extract(j.params, '$.generation') = reports.gen))";
 
 pub const UPSERT_HEARTBEAT: &str = "INSERT INTO host_heartbeats (tenant_id, host_id, heartbeat, clock_skew_ms, received_at) \
      VALUES (?1, ?2, ?3, ?4, ?5) \
@@ -827,7 +836,6 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         ids.sort();
-        c.execute(PLACE_DECOYS, params!["t1", host]).unwrap();
         ids
     }
 
@@ -861,80 +869,217 @@ mod tests {
     }
 
     #[test]
-    fn finishing_needs_the_leasing_host() {
+    fn job_migration_only_repairs_provably_unrunnable_pending_creates() {
+        let c = Connection::open_in_memory().unwrap();
+        for m in &MIGRATIONS[..7] {
+            c.execute_batch(m).unwrap();
+        }
+        for id in ["orphan", "ambiguous"] {
+            insert_decoy(&c, id, "t1", 1, "pending");
+            job(&c, id, id, Some("h1"), 1, 1000);
+        }
+        c.execute("UPDATE jobs SET status='rejected'", []).unwrap();
+        c.execute(
+            "UPDATE jobs SET params=?1 WHERE id='ambiguous'",
+            [r#"{"artefact":"emulator:redis/p","generation":1}"#],
+        )
+        .unwrap();
+        c.execute_batch(MIGRATIONS[7]).unwrap();
+        let state = |id| {
+            c.query_row("SELECT state FROM decoys WHERE id=?1", [id], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(state("orphan"), "failed");
+        assert_eq!(state("ambiguous"), "pending");
+        assert_eq!(
+            c.query_row(COUNT_LIVE_DECOYS, ["t1"], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn queued_rebuilds_reserve_distinct_generations_and_lease_in_order() {
+        let c = db();
+        insert_decoy(&c, "d1", "t1", 1, "healthy");
+        for (id, ts) in [("r2", 1), ("r1", 1)] {
+            c.execute(
+                INSERT_JOB,
+                params![
+                    id,
+                    "t1",
+                    "d1",
+                    None::<String>,
+                    "decoy.rotate",
+                    None::<String>,
+                    None::<String>,
+                    id,
+                    ts,
+                    10_000,
+                    "queued",
+                    r#"{"generation":1}"#,
+                    None::<i64>
+                ],
+            )
+            .unwrap();
+        }
+        let generations = c
+            .prepare("SELECT json_extract(params,'$.generation') FROM jobs ORDER BY queue_seq")
+            .unwrap()
+            .query_map([], |r| r.get::<_, u32>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(generations, vec![2, 3]);
+        assert_eq!(lease(&c, "a", 3, 10), vec!["r2"]);
+        assert!(lease(&c, "b", 4, 10).is_empty());
+        assert!(lease(&c, "a", 5, 10).is_empty());
+    }
+
+    #[test]
+    fn late_receipt_closes_its_job_without_overwriting_a_newer_projection() {
+        let c = db();
+        insert_decoy(&c, "d1", "t1", 1, "healthy");
+        job(&c, "z", "d1", None, 1, 10);
+        assert_eq!(lease(&c, "host", 2, 1), ["z"]);
+        job(&c, "a", "d1", None, 10, 100);
+        assert_eq!(lease(&c, "host", 11, 1), ["a"]);
+        for (id, target, expected) in [("a", "stopped", "healthy"), ("z", "healthy", "stopped")] {
+            c.query_row(
+                COMPLETE_JOB,
+                params![
+                    "t1",
+                    "host",
+                    id,
+                    "saved",
+                    "succeeded",
+                    target,
+                    1,
+                    0,
+                    12,
+                    "audit",
+                    expected,
+                    1
+                ],
+                |_| Ok(()),
+            )
+            .unwrap();
+        }
+        let result: (String, u32) = c
+            .query_row(
+                "SELECT state, (SELECT count(*) FROM job_receipts) FROM decoys WHERE id='d1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(result, ("stopped".into(), 2));
+        let stale = c
+            .query_row(&job_for_ack(), ["t1", "host", "z"], |r| {
+                r.get::<_, bool>("superseded")
+            })
+            .unwrap();
+        assert!(stale);
+    }
+
+    #[test]
+    fn ack_projection_and_receipt_are_atomic() {
         let c = db();
         insert_decoy(&c, "d1", "t1", 1, "pending");
         job(&c, "j1", "d1", None, 1, 10_000);
         lease(&c, "host-a", 100, 10);
-        let other: Option<String> = c
-            .query_row(
-                &finish_job(),
-                params!["t1", "host-b", "j1", "succeeded"],
-                |r| r.get(0),
-            )
-            .optional()
-            .unwrap();
-        assert_eq!(other, None);
-        let mine: Option<String> = c
-            .query_row(
-                &finish_job(),
-                params!["t1", "host-a", "j1", "succeeded"],
-                |r| r.get(10),
-            )
-            .optional()
-            .unwrap();
-        assert_eq!(mine.as_deref(), Some("succeeded"));
-        let again: Option<String> = c
-            .query_row(
-                &finish_job(),
-                params!["t1", "host-a", "j1", "failed"],
-                |r| r.get(0),
-            )
-            .optional()
-            .unwrap();
-        assert_eq!(again, None, "a finished job cannot be finished twice");
-    }
-
-    #[test]
-    fn decoy_state_is_compare_and_set() {
-        let c = db();
-        insert_decoy(&c, "d1", "t1", 1, "rotating");
-        let set = |from: &str, to: &str, bump: i64| -> bool {
+        let apply = |host, expected| {
             c.query_row(
-                SET_DECOY_STATE,
-                params!["t1", "d1", from, to, bump, 5],
+                COMPLETE_JOB,
+                params![
+                    "t1",
+                    host,
+                    "j1",
+                    "result",
+                    "succeeded",
+                    "healthy",
+                    1,
+                    1,
+                    150,
+                    "audit",
+                    expected,
+                    1
+                ],
                 |r| r.get::<_, String>(0),
             )
             .optional()
             .unwrap()
-            .is_some()
         };
-        assert!(!set("healthy", "stopped", 0));
-        assert!(set("rotating", "starting", 1));
-        let generation: i64 = c
-            .query_row("SELECT generation FROM decoys WHERE id = 'd1'", [], |r| {
-                r.get(0)
-            })
+        assert_eq!(apply("host-b", "pending"), None);
+        assert_eq!(apply("host-a", "starting"), None);
+        assert_eq!(apply("host-a", "pending").as_deref(), Some("j1"));
+        assert_eq!(apply("host-a", "pending"), None);
+        let observed: (String, String, i64, String) = c
+            .query_row(
+                "SELECT j.status, d.state, d.dry_run, r.audit FROM jobs j
+            JOIN decoys d ON j.decoy_id=d.id JOIN job_receipts r ON r.job_id=j.id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
             .unwrap();
-        assert_eq!(generation, 2);
+        assert_eq!(
+            observed,
+            ("succeeded".into(), "healthy".into(), 1, "audit".into())
+        );
     }
 
     #[test]
-    fn dry_run_and_agent_runtime_are_recorded() {
+    fn deadline_report_before_ack_fences_the_exact_generation() {
         let c = db();
-        insert_decoy(&c, "d1", "t1", 1, "healthy");
-        let dry = |c: &Connection| -> i64 {
-            c.query_row(&decoy_by_id(), params!["t1", "d1"], |r| r.get(12))
-                .unwrap()
+        insert_decoy(&c, "d1", "t1", 1, "pending");
+        job(&c, "j1", "d1", None, 1, 10_000);
+        lease(&c, "h1", 10, 1);
+        let report = r#"{"deadline_stops":[{"decoy_id":"d1","generation":1}]}"#;
+        c.execute(RECORD_DEADLINE_STOPS, params!["t1", "h2", report, 12])
+            .unwrap();
+        let watermark = || {
+            c.query_row("SELECT deadline_stopped_generation FROM decoys", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
         };
-        assert_eq!(dry(&c), 0, "decoys are not dry runs by default");
-        c.execute(SET_DECOY_DRY_RUN, params!["t2", "d1", 1])
+        assert_eq!(watermark(), 0);
+        c.execute(RECORD_DEADLINE_STOPS, params!["t1", "h1", report, 12])
             .unwrap();
-        assert_eq!(dry(&c), 0, "another tenant cannot mark it");
-        c.execute(SET_DECOY_DRY_RUN, params!["t1", "d1", 1])
+        assert_eq!(watermark(), 1);
+        c.query_row(
+            COMPLETE_JOB,
+            params![
+                "t1",
+                "h1",
+                "j1",
+                "original result",
+                "succeeded",
+                "healthy",
+                1,
+                0,
+                15,
+                "audit",
+                "pending",
+                1
+            ],
+            |_| Ok(()),
+        )
+        .unwrap();
+        let state: String = c
+            .query_row("SELECT state FROM decoys", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(dry(&c), 1);
+        assert_eq!(state, "stopped");
+        let bad = r#"{"deadline_stops":[{"decoy_id":"d1","generation":200}]}"#;
+        c.execute(RECORD_DEADLINE_STOPS, params!["t1", "h1", bad, 16])
+            .unwrap();
+        assert_eq!(watermark(), 1);
+    }
 
+    #[test]
+    fn agent_runtime_is_recorded() {
+        let c = db();
         c.execute(
             INSERT_AGENT,
             params![

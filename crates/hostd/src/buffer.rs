@@ -11,6 +11,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use foiled_core::capture::CaptureEvent;
 
@@ -21,6 +22,7 @@ pub struct OfflineBuffer {
     cap_bytes: u64,
     segment_bytes: u64,
     dropped: u64,
+    head: u64,
 }
 
 fn segment_no(p: &Path) -> Option<u64> {
@@ -63,6 +65,7 @@ impl OfflineBuffer {
             cap_bytes,
             segment_bytes,
             dropped: 0,
+            head: 0,
         })
     }
 
@@ -107,31 +110,61 @@ impl OfflineBuffer {
     }
 
     pub fn push(&mut self, event: &CaptureEvent) -> std::io::Result<()> {
-        let line = serde_json::to_string(event)?;
+        self.push_batch(std::slice::from_ref(event))
+    }
+
+    fn push_batch(&mut self, events: &[CaptureEvent]) -> std::io::Result<()> {
         let segs = self.segments()?;
-        let path = match segs.last() {
-            Some((_, p)) if fs::metadata(p)?.len() < self.segment_bytes => p.clone(),
-            Some((n, _)) => self.dir.join(format!("seg-{:012}.jsonl", n + 1)),
-            None => self.dir.join("seg-000000000000.jsonl"),
+        let mut index = segs.last().map_or(0, |(i, _)| *i);
+        let mut size = match segs.last() {
+            Some((_, p)) => fs::metadata(p)?.len(),
+            None => 0,
         };
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-        writeln!(f, "{line}")?;
-        f.sync_data()?;
+        let mut file: Option<fs::File> = None;
+        for event in events {
+            if size >= self.segment_bytes {
+                if let Some(f) = file.take() {
+                    f.sync_data()?;
+                }
+                size = 0;
+                index += 1;
+            }
+            let f = match file.as_mut() {
+                Some(f) => f,
+                None => file.insert(
+                    fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(self.dir.join(format!("seg-{index:012}.jsonl")))?,
+                ),
+            };
+            let mut line = serde_json::to_vec(event)?;
+            line.push(b'\n');
+            if let Err(e) = f.write_all(&line) {
+                // A disk-full write may have appended part of a JSON line.
+                // Restore its boundary before the writer retries this batch.
+                f.set_len(size)?;
+                return Err(e);
+            }
+            size += line.len() as u64;
+        }
+        if let Some(f) = file {
+            f.sync_data()?;
+        }
         self.enforce_cap()
     }
 
     fn enforce_cap(&mut self) -> std::io::Result<()> {
         loop {
             let segs = self.segments()?;
-            if segs.len() <= 1 || self.total_bytes()? <= self.cap_bytes {
+            if segs.is_empty() || self.total_bytes()? <= self.cap_bytes {
                 return Ok(());
             }
             let (_, oldest) = &segs[0];
-            self.dropped += BufReader::new(fs::File::open(oldest)?).lines().count() as u64;
+            let count = BufReader::new(fs::File::open(oldest)?).lines().count() as u64;
             fs::remove_file(oldest)?;
+            self.dropped += count;
+            self.head += count;
         }
     }
 
@@ -186,15 +219,58 @@ impl OfflineBuffer {
             if lines.len() <= n {
                 n -= lines.len();
                 fs::remove_file(&p)?;
+                self.head += lines.len() as u64;
             } else {
                 let rest = lines[n..].join("\n") + "\n";
                 let tmp = p.with_extension("tmp");
                 fs::write(&tmp, rest)?;
                 fs::rename(tmp, &p)?;
+                self.head += n as u64;
                 n = 0;
             }
         }
         Ok(())
+    }
+}
+
+/// A single spool shared by the writer and sender. Absolute line offsets
+/// prevent an acknowledgement from removing newer lines after cap eviction.
+#[derive(Clone)]
+pub struct SharedBuffer(Arc<Mutex<OfflineBuffer>>);
+
+impl From<OfflineBuffer> for SharedBuffer {
+    fn from(b: OfflineBuffer) -> Self {
+        Self(Arc::new(Mutex::new(b)))
+    }
+}
+
+impl SharedBuffer {
+    pub fn push(&self, e: &CaptureEvent) -> std::io::Result<()> {
+        self.0.lock().unwrap().push(e)
+    }
+    pub fn push_batch(&self, events: &[CaptureEvent]) -> std::io::Result<()> {
+        self.0.lock().unwrap().push_batch(events)
+    }
+    pub fn len(&self) -> std::io::Result<u64> {
+        self.0.lock().unwrap().len()
+    }
+    pub fn is_empty(&self) -> std::io::Result<bool> {
+        self.0.lock().unwrap().is_empty()
+    }
+    pub fn dropped(&self) -> u64 {
+        self.0.lock().unwrap().dropped()
+    }
+    pub fn note_dropped(&self, count: u64) {
+        self.0.lock().unwrap().note_dropped(count);
+    }
+    pub fn peek_batch(&self, max: usize) -> std::io::Result<(u64, PeekedBatch)> {
+        let b = self.0.lock().unwrap();
+        Ok((b.head, b.peek_batch(max)?))
+    }
+    pub fn commit(&self, head: u64, count: usize) -> std::io::Result<()> {
+        let mut b = self.0.lock().unwrap();
+        let remaining = (head + count as u64).saturating_sub(b.head);
+        b.commit(remaining as usize)
     }
 }
 
@@ -234,6 +310,20 @@ mod tests {
         assert_eq!(b.peek(1).unwrap()[0].event_id, "e2");
         b.commit(3).unwrap();
         assert!(b.is_empty().unwrap());
+    }
+
+    #[test]
+    fn cap_eviction_during_send_never_commits_unrelated_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b: SharedBuffer = OfflineBuffer::open_with_segments(tmp.path().into(), 500, 1)
+            .unwrap()
+            .into();
+        b.push(&event(1)).unwrap();
+        let (offset, first) = b.peek_batch(1).unwrap();
+        b.push(&event(2)).unwrap();
+        assert!(b.dropped() > 0);
+        b.commit(offset, first.raw_lines).unwrap();
+        assert_eq!(b.peek_batch(1).unwrap().1.items[0].0.event_id, "e2");
     }
 
     #[test]

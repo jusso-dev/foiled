@@ -198,6 +198,8 @@ paths:
       description: |
         Writes a `pending` decoy and a `decoy.create` job for a host agent to
         lease. Draft entries need `allow_draft: true` and `decoys:elevate`.
+        Sandbox and module entries need a pinned image. Recipe-only entries
+        remain in the catalogue and return 422 `artefact_unavailable` on launch.
         Deprecated entries and Docker-runtime entries are refused. Every
         decoy inherits deny-by-default egress (#4). Rate limited per principal
         (default 10 an hour) and capped per tenant (default 5 live decoys).
@@ -519,13 +521,14 @@ paths:
       operationId: ackJob
       summary: Report a job result
       description: |
-        Closes a job leased by this host. A reported `decoy_state` is applied
-        by walking the allowed transitions (`docs/rotation.md`); a successful
-        rotate or reset always passes through `rotating` and bumps the
-        generation. Impossible states are refused with 409. Audited as
+        Atomically records the leased job result and its decoy state. The
+        signed rebuild job identifies its successor generation. Repeating the
+        same result returns 204. A conflicting result or impossible transition
+        returns 409. The durable audit handoff records the event as
         `job.ack`, with any `failure_code` (for example
         `egress_unverified`, #93) copied into the audit detail. A
         `failure_code` on an outcome other than `failed` is refused with 422.
+        Successful lifecycle jobs must report the final state for their job kind.
       security: [{ mtls: [] }]
       x-foiled-status: implemented
       x-foiled-store: d1

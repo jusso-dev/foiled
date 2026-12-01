@@ -209,78 +209,89 @@ async fn ack(
         JobOutcome::Failed => "failed",
         JobOutcome::Rejected => "rejected",
     };
-    let job = state
-        .store
-        .finish_job(&who.tenant_id, &who.id, job_id, status)
+    let result_json = serde_json::to_string(&result).expect("job result serialises");
+    let get_job = || state.store.job_for_ack(&who.tenant_id, &who.id, job_id);
+    let read = get_job()
         .await?
-        .ok_or_else(|| ApiError::conflict("job is not leased by this host"))?;
-    let now = (state.clock)();
-
-    let mut applied = None;
-    if let (JobOutcome::Succeeded | JobOutcome::Failed, Some(target)) =
-        (result.outcome, result.decoy_state)
-    {
-        let decoy = state
-            .store
-            .get_decoy(&who.tenant_id, &job.decoy_id)
-            .await?
-            .ok_or_else(|| ApiError::not_found("decoy"))?;
-        // A successful rotate or reset is a rebuild: the decoy must pass
-        // through `rotating` so the generation bumps, even when it ends where
-        // it started.
-        let rebuild = result.outcome == JobOutcome::Succeeded
-            && matches!(
-                JobKind::parse(&job.kind),
-                Some(JobKind::DecoyRotate | JobKind::DecoyReset)
-            );
-        let path = if rebuild && decoy.state != DecoyState::Rotating {
-            decoy
-                .state
-                .path_to(DecoyState::Rotating)
-                .zip(DecoyState::Rotating.path_to(target))
-                .map(|(mut a, b)| {
-                    a.extend(b);
-                    a
-                })
+        .ok_or_else(|| ApiError::conflict("job is not assigned to this host"))?;
+    let job = read.job;
+    if let Some(receipt) = read.receipt {
+        return if receipt == result_json {
+            Ok(StatusCode::NO_CONTENT)
         } else {
-            decoy.state.path_to(target)
-        }
-        .ok_or_else(|| {
-            ApiError::conflict(format!(
-                "decoy cannot move from {} to {}",
-                decoy.state.as_str(),
-                target.as_str()
+            Err(ApiError::conflict(
+                "job already completed with a different result",
             ))
-        })?;
-        let mut cur = decoy.state;
-        for next in path {
-            let rebuild = cur == DecoyState::Rotating && next == DecoyState::Starting;
-            if !state
-                .store
-                .set_decoy_state(&who.tenant_id, &decoy.id, cur, next, rebuild, now)
-                .await?
-            {
-                return Err(ApiError::conflict("decoy state changed concurrently"));
-            }
-            cur = next;
+        };
+    }
+    if job.status != "leased" {
+        return Err(ApiError::conflict("job is not leased by this host"));
+    }
+    let decoy = state
+        .store
+        .get_decoy(&who.tenant_id, &job.decoy_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("decoy"))?;
+    let kind = JobKind::parse(&job.kind);
+    if result.outcome == JobOutcome::Succeeded {
+        let expected = match kind {
+            Some(
+                JobKind::DecoyCreate
+                | JobKind::DecoyStart
+                | JobKind::DecoyReset
+                | JobKind::DecoyRotate,
+            ) => Some(DecoyState::Healthy),
+            Some(JobKind::DecoyStop) => Some(DecoyState::Stopped),
+            Some(JobKind::DecoyDestroy) => Some(DecoyState::Destroyed),
+            Some(JobKind::DecoyMarkCompromised) => Some(DecoyState::Quarantined),
+            _ => None,
+        };
+        if result.decoy_state != expected {
+            return Err(ApiError::unprocessable(
+                "invalid_job_state",
+                "result does not match the job's required final state",
+            ));
         }
-        applied = Some(cur);
     }
-    // A build (create, rotate or reset) that reached a state says whether
-    // it ran on the recording runtime. Only builds change it: stopping a
-    // dry-run decoy leaves it a dry run (#91).
-    if applied.is_some()
-        && matches!(
-            JobKind::parse(&job.kind),
-            Some(JobKind::DecoyCreate | JobKind::DecoyRotate | JobKind::DecoyReset)
-        )
+    // Legacy host replay rejections do not prove that execution never happened.
+    let applied = match result.outcome {
+        _ if read.superseded => None,
+        JobOutcome::Rejected
+            if kind == Some(JobKind::DecoyCreate)
+                && decoy.state == DecoyState::Pending
+                && result.detail.as_deref() != Some("idempotency key already used") =>
+        {
+            Some(DecoyState::Failed)
+        }
+        JobOutcome::Rejected => None,
+        _ => result.decoy_state,
+    };
+    if let Some(target) = applied
+        && decoy.state.path_to(target).is_none()
     {
-        state
-            .store
-            .set_decoy_dry_run(&who.tenant_id, &job.decoy_id, result.dry_run)
-            .await?;
+        return Err(ApiError::conflict("invalid reported decoy transition"));
     }
-
+    let build = matches!(
+        kind,
+        Some(JobKind::DecoyCreate | JobKind::DecoyRotate | JobKind::DecoyReset)
+    );
+    // Bind the projection to the immutable generation in this particular job.
+    let generation =
+        if build && result.outcome == JobOutcome::Succeeded && applied == Some(DecoyState::Healthy)
+        {
+            let value = job
+                .params
+                .as_ref()
+                .and_then(|p| p["generation"].as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| ApiError::conflict("job has no generation"))?;
+            if value < decoy.generation {
+                return Err(ApiError::conflict("superseded generation"));
+            }
+            value
+        } else {
+            decoy.generation
+        };
     let outcome = match result.outcome {
         JobOutcome::Succeeded => Outcome::Accepted,
         JobOutcome::Failed => Outcome::Failed,
@@ -297,7 +308,36 @@ async fn ack(
         "dry_run": result.dry_run,
         "failure_code": result.failure_code.map(FailureCode::as_str),
     });
-    state.store.append_audit(rec).await?;
+    let completion = crate::store::JobCompletion {
+        result: result_json.clone(),
+        status,
+        expected_state: decoy.state,
+        expected_generation: decoy.generation,
+        target: applied,
+        generation,
+        dry_run: if build && applied.is_some() {
+            result.dry_run
+        } else {
+            decoy.dry_run
+        },
+        audit: rec,
+    };
+    if !state.store.complete_job(completion).await? {
+        // Another identical acknowledgement may have won the compare-and-set.
+        match get_job().await? {
+            Some(saved) if saved.receipt.as_deref() == Some(&result_json) => {}
+            Some(saved) if saved.receipt.is_none() && saved.job.status == "leased" => {
+                // A concurrent heartbeat may have committed a deadline stop.
+                // The original receipt can be projected against the new state.
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "retry_ack",
+                    "decoy changed while acknowledging; retry this result",
+                ));
+            }
+            _ => return Err(ApiError::conflict("job completed with a different result")),
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -314,7 +354,10 @@ async fn heartbeat(
         return Err(ApiError::bad_request("host_id in the body does not match"));
     }
     let now = (state.clock)();
-    let skew = hb.host_time - now;
+    if hb.deadline_stops.len() > 100 || hb.deadline_stops.iter().any(|s| s.generation == 0) {
+        return Err(ApiError::bad_request("invalid deadline stop report"));
+    }
+    let skew = hb.host_time.saturating_sub(now);
     let value = serde_json::to_value(&hb).map_err(|e| ApiError::bad_request(e.to_string()))?;
     state
         .store

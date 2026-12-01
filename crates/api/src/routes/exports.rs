@@ -194,18 +194,14 @@ pub fn export_input(
             .flat_map(|c| foiled_core::campaign::member_links(&cfg_links, c))
             .map(|l| ((l.attempt_id.clone(), l.target.clone()), l))
             .collect();
-    let by_id: HashMap<&str, &CaptureEvent> =
-        events.iter().map(|e| (e.event_id.as_str(), e)).collect();
+    let by_id = foiled_core::attempt::EventIndex::new(events);
     let cfg = ConfidenceConfig::default();
     let empty = BTreeMap::new();
     let records = attempts
         .into_iter()
         .map(|attempt| {
-            let mine: Vec<CaptureEvent> = attempt
-                .event_ids
-                .iter()
-                .filter_map(|id| by_id.get(id.as_str()).map(|e| (*e).clone()))
-                .collect();
+            let mine: Vec<CaptureEvent> =
+                by_id.for_attempt(&attempt).into_iter().cloned().collect();
             let links = crate::links::links_for_attempt(
                 &cfg,
                 catalogue.get(&attempt.catalogue_id),

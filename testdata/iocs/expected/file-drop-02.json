@@ -25,6 +25,15 @@
   "event_ids": [
     "fd-01"
   ],
+  "event_refs": [
+    {
+      "event_id": "fd-01",
+      "source": {
+        "kind": "host",
+        "id": "host-1"
+      }
+    }
+  ],
   "extracted_from": [
     "application:data.user_agent"
   ],

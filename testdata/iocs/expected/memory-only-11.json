@@ -25,6 +25,15 @@
   "event_ids": [
     "mem-06"
   ],
+  "event_refs": [
+    {
+      "event_id": "mem-06",
+      "source": {
+        "kind": "host",
+        "id": "host-1"
+      }
+    }
+  ],
   "extracted_from": [
     "egress:dst.ip"
   ],

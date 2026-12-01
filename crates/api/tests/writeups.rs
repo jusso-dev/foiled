@@ -452,13 +452,25 @@ async fn a_publish_that_loses_a_race_leaves_the_winner_alone() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(again, page);
-    // A different write-up with the same slug loses too, and is put back
-    // to approved without touching the winner's page.
+    // A slug collision changes neither the loser nor the winner.
     let id2 = approved(&h, clean_body()).await;
+    let (_, before) = get(
+        &h.state,
+        "publisher",
+        &format!("/v0/write-ups/{id2}/versions"),
+    )
+    .await;
     let (st, _) = to(&h, "publisher", &id2, json!({"to": "published"})).await;
     assert_eq!(st, StatusCode::CONFLICT);
     let (_, w2) = get(&h.state, "publisher", &format!("/v0/write-ups/{id2}")).await;
     assert_eq!(w2["status"], "approved");
+    let (_, versions) = get(
+        &h.state,
+        "publisher",
+        &format!("/v0/write-ups/{id2}/versions"),
+    )
+    .await;
+    assert_eq!(versions, before);
     let (_, after) = get(
         &h.state,
         "",
@@ -501,36 +513,61 @@ async fn a_failed_withdrawal_leaves_it_published_and_can_be_retried() {
 }
 
 #[tokio::test]
-async fn a_slug_clash_whose_revert_fails_is_reported() {
+async fn losing_withdrawal_cas_keeps_the_live_page() {
     let h = harness(NOW).await;
-    let first = approved(&h, clean_body()).await;
-    let (st, _) = to(&h, "publisher", &first, json!({"to": "published"})).await;
-    assert_eq!(st, StatusCode::OK);
-    let (_, before) = get(
-        &h.state,
-        "",
-        "/v0/public/exploited/demo-app-upload-path-traversal",
-    )
-    .await;
-    let second = approved(&h, clean_body()).await;
-    h.store.fail_writeup_update_for("revert.publish");
-    let (st, b) = to(&h, "publisher", &second, json!({"to": "published"})).await;
-    assert_eq!(st, StatusCode::CONFLICT, "{b}");
-    assert_eq!(b["error"]["code"], "publish_incomplete");
+    let id = approved(&h, clean_body()).await;
+    assert_eq!(
+        to(&h, "publisher", &id, json!({"to": "published"})).await.0,
+        StatusCode::OK
+    );
+    h.store.fail_writeup_update_for("transition.withdrawn");
+    assert_eq!(
+        to(&h, "publisher", &id, json!({"to": "withdrawn"})).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        get(
+            &h.state,
+            "",
+            "/v0/public/exploited/demo-app-upload-path-traversal"
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn failed_purge_survives_the_request_and_a_retry_clears_it() {
+    use foiled_api::store::Store;
+    let mut h = harness(NOW).await;
+    let id = approved(&h, clean_body()).await;
+    h.state.cache_purger = std::sync::Arc::new(foiled_api::sinks::NoCachePurger);
+    assert_eq!(
+        to(&h, "publisher", &id, json!({"to": "published"})).await.0,
+        StatusCode::OK
+    );
+    let old = h.store.pending_page_purges(None, 10).await.unwrap();
+    assert_eq!(old.len(), 1);
+    assert_eq!(
+        to(&h, "publisher", &id, json!({"to": "withdrawn"})).await.0,
+        StatusCode::OK
+    );
+    h.store.finish_page_purge(old[0].0).await.unwrap();
+    assert_eq!(
+        h.store.pending_page_purges(None, 10).await.unwrap().len(),
+        1
+    );
+    h.state.cache_purger = h.purger.clone();
+    assert_eq!(
+        to(&h, "publisher", &id, json!({"to": "withdrawn"})).await.0,
+        StatusCode::OK
+    );
     assert!(
         h.store
-            .audit()
-            .iter()
-            .any(|a| a.action == "writeup.publish_revert_failed"
-                && a.outcome == foiled_core::audit::Outcome::Failed)
+            .pending_page_purges(None, 10)
+            .await
+            .unwrap()
+            .is_empty()
     );
-    // The first write-up's page is untouched.
-    let (st, page) = get(
-        &h.state,
-        "",
-        "/v0/public/exploited/demo-app-upload-path-traversal",
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(page, before);
 }

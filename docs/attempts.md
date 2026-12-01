@@ -8,13 +8,13 @@ The contract is [`schemas/attempt.schema.json`](../schemas/attempt.schema.json).
 
 | Field | Meaning |
 | --- | --- |
-| `attempt_id` | `att_` plus 24 hex characters, a hash of tenant, decoy, source and the first event id. Stable for the same evidence. |
+| `attempt_id` | `att_` plus 24 hex characters, a hash of tenant, decoy, source and the first event id. When a decoy has captured through multiple authenticated senders, their sender-qualified IDs supersede its ambiguous legacy IDs. Past decisions on those legacy IDs remain available for analyst review. |
 | `tenant_id`, `decoy_id`, `catalogue_id`, `decoy_kind` | Where it happened. |
-| `sensor_id` | Set when the events came from an edge sensor (#31). |
+| `source`, `sensor_id` | Authenticated sender kind and ID. `sensor_id` also names the sender when it is an edge sensor. Older snapshots can omit `source`. |
 | `src` | The attacker's address as the decoy saw it. |
 | `first_seen`, `last_seen` | Unix ms. |
 | `state`, `state_history` | `probe`, `exploit` or `post-exploitation`, and every move with the signal and event that caused it. |
-| `event_ids`, `payload_refs` | The capture events and R2 objects that make up the attempt. |
+| `event_ids`, `payload_refs` | The sending identity scopes every capture event ID. Payload references identify R2 objects. |
 | `hook_hits` | Vulnerable-path hooks that fired (#32), with stage and CVE id. |
 | `ioc_refs` | Ids of the IOCs extracted from the attempt, in order of first appearance ([iocs.md](iocs.md), #34). Filled by the API read model; `attempt::build` alone leaves it empty. |
 | `campaign_id` | The campaign the attempt was clustered into, or null ([campaigns.md](campaigns.md), #33). Filled by the API read model: by clustering on the list, from the campaign registry on the detail route, so ids hold as the window moves ([campaigns.md](campaigns.md#api)); `attempt::build` alone leaves it null. |
@@ -23,9 +23,9 @@ The contract is [`schemas/attempt.schema.json`](../schemas/attempt.schema.json).
 
 ## Grouping
 
-1. Sort the tenant's events by time, then event id.
-2. **Attacker-facing events** (`network`, `application`, `hook` channels) are keyed by decoy and source address. A new attempt starts when the same source has been quiet on the same decoy for more than the idle gap (default 30 minutes).
-3. **Guest-side events** (`egress`, `dns`, `filesystem`, `process`, `quarantine`) come from inside the decoy, so their `src` is the guest. They join the most recently active attempt on the same decoy within the idle gap. If there is none, they are reported as orphans rather than dropped.
+1. Sort the tenant's events by time, event ID, sender kind and sender fingerprint.
+2. **Attacker-facing events** (`network`, `application`, `hook` channels) are keyed by decoy, sending identity and source address. A new attempt starts when the same source has been quiet on the same decoy for more than the idle gap (default 30 minutes).
+3. **Guest-side events** (`egress`, `dns`, `filesystem`, `process`, `quarantine`) come from inside the decoy, so their `src` is the guest. They join the most recently active attempt from the same decoy and sending identity within the idle gap. If there is none, they are reported as orphans rather than dropped.
 4. Attempts stay per decoy. Cross-decoy and cross-sensor grouping is the campaign layer ([campaigns.md](campaigns.md), #33).
 
 Examples, both in the [golden test](../testdata/attempts/demo-fleet.input.json):

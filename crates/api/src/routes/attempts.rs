@@ -145,35 +145,7 @@ pub(crate) struct WindowModel {
     pub cut: Option<EventCursor>,
 }
 
-/// A position in a tenant's events, in the `(ts, event_id)` order every
-/// store reads them in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EventCursor {
-    pub ts: i64,
-    pub event_id: String,
-}
-
-/// Longest event id a cursor carries.
-const MAX_CURSOR_ID_BYTES: usize = 512;
-
-impl EventCursor {
-    /// `<ts>.<hex of event_id>`: opaque to clients, safe in a header and a
-    /// query string whatever the sender put in the event id.
-    pub fn encode(&self) -> String {
-        format!("{}.{}", self.ts, hex::encode(self.event_id.as_bytes()))
-    }
-
-    pub fn decode(s: &str) -> Option<EventCursor> {
-        let (ts, id) = s.split_once('.')?;
-        if id.len() > 2 * MAX_CURSOR_ID_BYTES {
-            return None;
-        }
-        Some(EventCursor {
-            ts: ts.parse().ok()?,
-            event_id: String::from_utf8(hex::decode(id).ok()?).ok()?,
-        })
-    }
-}
+pub use foiled_core::capture::EventCursor;
 
 /// Build attempts, their IOCs and their campaigns for a tenant over a window.
 pub(crate) async fn window_model(
@@ -220,7 +192,7 @@ pub(crate) async fn window_model_capped(
         Some(c) => {
             state
                 .store
-                .events_after(tenant_id, (c.ts, c.event_id.clone()), until, cap + 1)
+                .events_after(tenant_id, c.clone(), until, cap + 1)
                 .await?
         }
     };
@@ -228,10 +200,7 @@ pub(crate) async fn window_model_capped(
     let mut events = events;
     events.truncate(cap);
     let cut = if truncated {
-        events.last().map(|e| EventCursor {
-            ts: e.ts,
-            event_id: e.event_id.clone(),
-        })
+        events.last().map(EventCursor::of)
     } else {
         None
     };
@@ -540,8 +509,7 @@ async fn list(
         })
         .collect();
     if q.technique.is_some() || q.min_confidence.is_some() {
-        let by_id: std::collections::HashMap<&str, &foiled_core::capture::CaptureEvent> =
-            events.iter().map(|e| (e.event_id.as_str(), e)).collect();
+        let by_id = foiled_core::attempt::EventIndex::new(&events);
         items.retain(|a| link_filter_matches(&state, a, &by_id, &q));
     }
     // Newest activity first.
@@ -556,15 +524,11 @@ async fn list(
 fn link_filter_matches(
     state: &AppState,
     attempt: &Attempt,
-    by_id: &std::collections::HashMap<&str, &foiled_core::capture::CaptureEvent>,
+    by_id: &foiled_core::attempt::EventIndex<'_>,
     q: &AttemptQuery,
 ) -> bool {
     use foiled_core::confidence::LinkKind;
-    let mine: Vec<_> = attempt
-        .event_ids
-        .iter()
-        .filter_map(|id| by_id.get(id.as_str()).map(|e| (*e).clone()))
-        .collect();
+    let mine: Vec<_> = by_id.for_attempt(attempt).into_iter().cloned().collect();
     let links = crate::links::links_for_attempt(
         &foiled_core::confidence::ConfidenceConfig::default(),
         state.catalogue.get(&attempt.catalogue_id),
@@ -678,9 +642,10 @@ async fn attempt_links(
         .into_iter()
         .find(|a| a.attempt_id == attempt_id)
         .ok_or_else(|| ApiError::not_found("attempt"))?;
-    let mine: Vec<_> = events
+    let mine: Vec<_> = foiled_core::attempt::EventIndex::new(&events)
+        .for_attempt(&attempt)
         .into_iter()
-        .filter(|e| attempt.event_ids.contains(&e.event_id))
+        .cloned()
         .collect();
     let overrides = state
         .store

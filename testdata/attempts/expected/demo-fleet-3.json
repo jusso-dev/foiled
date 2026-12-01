@@ -5,6 +5,10 @@
   "catalogue_id": "emulator/redis/7.0",
   "decoy_kind": "emulation",
   "sensor_id": null,
+  "source": {
+    "kind": "host",
+    "id": "host-1"
+  },
   "src": "192.0.2.44",
   "first_seen": 1792285443000,
   "last_seen": 1792285443000,

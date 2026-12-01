@@ -31,6 +31,9 @@ struct Inner {
     identities: Vec<IdentityRecord>,
     decoys: Vec<Decoy>,
     jobs: Vec<JobRecord>,
+    receipts: HashMap<String, String>,
+    applied_jobs: HashMap<String, usize>,
+    deadline_stops: HashMap<String, u32>,
     rate: HashMap<(String, i64), u32>,
     audit: Vec<AuditRecord>,
     events: Vec<CaptureEvent>,
@@ -65,6 +68,8 @@ struct Inner {
     writeup_versions: Vec<(String, WriteUpVersion)>,
     /// Tenant, write-up id and page.
     public_pages: Vec<(String, String, PublicPage)>,
+    page_purges: BTreeMap<i64, String>,
+    next_purge_id: i64,
     radar: Vec<RadarPoint>,
     pending: Vec<PendingAction>,
     /// Each pending action read moves this clock on by `.1` ms (tests).
@@ -301,6 +306,31 @@ impl MemoryStore {
             .push((tenant_id.into(), writeup_id.into(), page));
     }
 
+    fn capture_window(
+        &self,
+        tenant: &str,
+        limit: usize,
+        in_window: impl Fn(&CaptureEvent) -> bool,
+    ) -> Vec<CaptureEvent> {
+        let g = self.lock();
+        let multiple = foiled_core::attempt::multi_sender_decoys(&g.events);
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for e in &g.events {
+            if e.tenant_id.as_deref() == Some(tenant)
+                && seen.insert((&e.source, &e.event_id))
+                && in_window(e)
+            {
+                let mut capture = e.clone();
+                capture.multiple_senders = multiple.contains(&(tenant, e.decoy_id.as_str()));
+                out.push(capture);
+            }
+        }
+        out.sort_by(|a, b| a.cmp_capture_order(b));
+        out.truncate(limit);
+        out
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         // A poisoned lock only happens after a panic in a test; keep going.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -315,36 +345,32 @@ impl Store for MemoryStore {
     fn events_after(
         &self,
         tenant_id: &str,
-        after: (i64, String),
+        after: foiled_core::capture::EventCursor,
         until: i64,
         limit: usize,
     ) -> StoreFuture<'_, Vec<CaptureEvent>> {
-        let mut out: Vec<CaptureEvent> = self
-            .lock()
-            .events
-            .iter()
-            .filter(|e| e.tenant_id.as_deref() == Some(tenant_id) && e.ts < until)
-            .filter(|e| (e.ts, &e.event_id) > (after.0, &after.1))
-            .cloned()
-            .collect();
-        let source = |e: &CaptureEvent| e.source.as_ref().map(|s| (s.kind, s.id.clone()));
-        let mut seen = std::collections::HashSet::new();
-        out.retain(|e| seen.insert((source(e), e.event_id.clone())));
-        out.sort_by(|a, b| (a.ts, &a.event_id).cmp(&(b.ts, &b.event_id)));
-        out.truncate(limit);
-        ready(Ok(out))
+        ready(Ok(self.capture_window(tenant_id, limit, |e| {
+            e.ts < until && after.precedes(e)
+        })))
     }
 
     fn event_signature(&self, tenant_id: &str, since: i64, until: i64) -> StoreFuture<'_, String> {
         let g = self.lock();
+        let multi = foiled_core::attempt::multi_sender_decoys(&g.events);
+        let mut scoped = 0;
         let (mut n, mut last) = (0usize, 0usize);
         for (i, e) in g.events.iter().enumerate() {
             if e.tenant_id.as_deref() == Some(tenant_id) && e.ts >= since && e.ts < until {
                 n += 1;
                 last = i + 1;
+                scoped += usize::from(multi.contains(&(tenant_id, e.decoy_id.as_str())));
             }
         }
-        ready(Ok(format!("{n}:{last}")))
+        ready(Ok(if scoped == 0 {
+            format!("{n}:{last}")
+        } else {
+            format!("{n}:{last}:{scoped}")
+        }))
     }
 
     fn tenants_with_events(&self, since: i64) -> StoreFuture<'_, Vec<String>> {
@@ -985,17 +1011,53 @@ impl Store for MemoryStore {
     }
 
     fn count_live_decoys(&self, tenant_id: &str) -> StoreFuture<'_, u32> {
-        let n = self
-            .lock()
+        let g = self.lock();
+        let n = g
             .decoys
             .iter()
             .filter(|d| d.tenant_id == tenant_id && d.state != DecoyState::Destroyed)
+            .filter(|d| {
+                !(d.state == DecoyState::Failed
+                    && g.jobs.iter().any(|j| {
+                        j.decoy_id == d.id && j.kind == "decoy.create" && j.status == "rejected"
+                    }))
+            })
             .count();
         ready(Ok(n as u32))
     }
 
-    fn insert_job(&self, job: JobRecord) -> StoreFuture<'_, ()> {
-        self.lock().jobs.push(job);
+    fn rejected_create(&self, tenant: &str, decoy: &str) -> StoreFuture<'_, bool> {
+        ready(Ok(self.lock().jobs.iter().any(|j| {
+            j.tenant_id == tenant
+                && j.decoy_id == decoy
+                && j.kind == "decoy.create"
+                && j.status == "rejected"
+        })))
+    }
+
+    fn insert_job(&self, mut job: JobRecord) -> StoreFuture<'_, ()> {
+        let mut g = self.lock();
+        if matches!(job.kind.as_str(), "decoy.rotate" | "decoy.reset")
+            && let Some(params) = job.params.as_mut()
+        {
+            let reserved = g
+                .jobs
+                .iter()
+                .filter(|j| {
+                    j.decoy_id == job.decoy_id
+                        && matches!(j.kind.as_str(), "decoy.rotate" | "decoy.reset")
+                })
+                .filter_map(|j| j.params.as_ref()?.get("generation")?.as_u64())
+                .max()
+                .unwrap_or(0);
+            let current = g
+                .decoys
+                .iter()
+                .find(|d| d.id == job.decoy_id)
+                .map_or(0, |d| u64::from(d.generation));
+            params["generation"] = (current.max(reserved) + 1).into();
+        }
+        g.jobs.push(job);
         ready(Ok(()))
     }
 
@@ -1081,11 +1143,19 @@ impl Store for MemoryStore {
         let mut g = self.lock();
         let mut leased = Vec::new();
         let mut placed = Vec::new();
-        let mut order: Vec<usize> = (0..g.jobs.len()).collect();
-        order.sort_by_key(|&i| (g.jobs[i].created_at, g.jobs[i].id.clone()));
-        for i in order {
+        for i in 0..g.jobs.len() {
             if leased.len() >= limit {
                 break;
+            }
+            let candidate = &g.jobs[i];
+            if g.decoys.iter().any(|d| {
+                d.id == candidate.decoy_id && d.host_id.as_deref().is_some_and(|h| h != host_id)
+            }) || g.jobs[..i].iter().any(|j| {
+                j.decoy_id == candidate.decoy_id
+                    && matches!(j.status.as_str(), "queued" | "leased")
+                    && j.expires_at > now
+            }) {
+                continue;
             }
             let j = &mut g.jobs[i];
             let mine = match j.host_id.as_deref() {
@@ -1113,54 +1183,78 @@ impl Store for MemoryStore {
         ready(Ok(leased))
     }
 
-    fn finish_job(
+    fn job_for_ack(
         &self,
-        tenant_id: &str,
-        host_id: &str,
-        job_id: &str,
-        status: &str,
-    ) -> StoreFuture<'_, Option<JobRecord>> {
-        let mut g = self.lock();
-        let found = g.jobs.iter_mut().find(|j| {
-            j.tenant_id == tenant_id
-                && j.id == job_id
-                && j.host_id.as_deref() == Some(host_id)
-                && j.status == "leased"
-        });
-        let out = found.map(|j| {
-            j.status = status.to_string();
-            j.leased_until = None;
-            j.clone()
-        });
-        ready(Ok(out))
+        tenant: &str,
+        host: &str,
+        id: &str,
+    ) -> StoreFuture<'_, Option<crate::store::JobAckState>> {
+        let g = self.lock();
+        ready(Ok(g
+            .jobs
+            .iter()
+            .enumerate()
+            .find(|(_, j)| {
+                j.id == id && j.tenant_id == tenant && j.host_id.as_deref() == Some(host)
+            })
+            .map(|(index, j)| crate::store::JobAckState {
+                job: j.clone(),
+                receipt: g.receipts.get(id).cloned(),
+                superseded: g
+                    .applied_jobs
+                    .get(&j.decoy_id)
+                    .is_some_and(|last| *last > index),
+            })))
     }
 
-    fn set_decoy_state(
-        &self,
-        tenant_id: &str,
-        decoy_id: &str,
-        from: DecoyState,
-        to: DecoyState,
-        bump_generation: bool,
-        now: i64,
-    ) -> StoreFuture<'_, bool> {
+    fn complete_job(&self, c: crate::store::JobCompletion) -> StoreFuture<'_, bool> {
         let mut g = self.lock();
-        let d = g
-            .decoys
-            .iter_mut()
-            .find(|d| d.tenant_id == tenant_id && d.id == decoy_id && d.state == from);
-        let ok = match d {
-            Some(d) => {
-                d.state = to;
-                d.updated_at = now;
-                if bump_generation {
-                    d.generation += 1;
-                }
-                true
-            }
-            None => false,
+        let job_id = c
+            .audit
+            .job_id
+            .as_deref()
+            .expect("job completion has a job id");
+        let Some(j) = g.jobs.iter().position(|j| {
+            j.id == job_id
+                && j.tenant_id == c.audit.tenant_id
+                && j.host_id.as_deref() == Some(&c.audit.actor_id)
+                && j.status == "leased"
+        }) else {
+            return ready(Ok(false));
         };
-        ready(Ok(ok))
+        let Some(i) = g.decoys.iter().position(|d| {
+            d.id == g.jobs[j].decoy_id
+                && d.tenant_id == c.audit.tenant_id
+                && d.host_id == g.jobs[j].host_id
+                && d.state == c.expected_state
+                && d.generation == c.expected_generation
+        }) else {
+            return ready(Ok(false));
+        };
+        g.jobs[j].status = c.status.into();
+        g.jobs[j].leased_until = None;
+        let decoy_id = g.decoys[i].id.clone();
+        if let Some(state) = c.target
+            && g.applied_jobs.get(&decoy_id).is_none_or(|last| *last < j)
+        {
+            g.applied_jobs.insert(decoy_id, j);
+            let stopped = g
+                .deadline_stops
+                .get(&g.decoys[i].id)
+                .is_some_and(|n| *n >= c.generation);
+            let d = &mut g.decoys[i];
+            d.state = if state == DecoyState::Healthy && stopped {
+                DecoyState::Stopped
+            } else {
+                state
+            };
+            d.generation = c.generation;
+            d.dry_run = c.dry_run;
+            d.updated_at = c.audit.ts;
+        }
+        g.receipts.insert(job_id.into(), c.result);
+        g.audit.push(c.audit);
+        ready(Ok(true))
     }
 
     fn record_heartbeat(
@@ -1169,29 +1263,52 @@ impl Store for MemoryStore {
         host_id: &str,
         heartbeat: serde_json::Value,
         clock_skew_ms: i64,
-        _now: i64,
+        now: i64,
     ) -> StoreFuture<'_, ()> {
-        self.lock().heartbeats.insert(
+        let mut g = self.lock();
+        if let Some(reports) = heartbeat["deadline_stops"].as_array() {
+            for report in reports {
+                let (Some(id), Some(generation)) = (
+                    report["decoy_id"].as_str(),
+                    report["generation"]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok()),
+                ) else {
+                    continue;
+                };
+                let pending = g.jobs.iter().any(|j| {
+                    j.decoy_id == id
+                        && j.host_id.as_deref() == Some(host_id)
+                        && j.status == "leased"
+                        && matches!(
+                            j.kind.as_str(),
+                            "decoy.create" | "decoy.rotate" | "decoy.reset"
+                        )
+                        && j.params.as_ref().and_then(|p| p["generation"].as_u64())
+                            == Some(u64::from(generation))
+                });
+                let Some(d) = g.decoys.iter_mut().find(|d| {
+                    d.id == id
+                        && d.tenant_id == tenant_id
+                        && d.host_id.as_deref() == Some(host_id)
+                        && (d.generation == generation || pending)
+                }) else {
+                    continue;
+                };
+                if d.generation == generation
+                    && matches!(d.state, DecoyState::Starting | DecoyState::Healthy)
+                {
+                    d.state = DecoyState::Stopped;
+                    d.updated_at = now;
+                }
+                let highest = g.deadline_stops.entry(id.to_owned()).or_default();
+                *highest = (*highest).max(generation);
+            }
+        }
+        g.heartbeats.insert(
             (tenant_id.to_string(), host_id.to_string()),
             (heartbeat, clock_skew_ms),
         );
-        ready(Ok(()))
-    }
-
-    fn set_decoy_dry_run(
-        &self,
-        tenant_id: &str,
-        decoy_id: &str,
-        dry_run: bool,
-    ) -> StoreFuture<'_, ()> {
-        if let Some(d) = self
-            .lock()
-            .decoys
-            .iter_mut()
-            .find(|d| d.tenant_id == tenant_id && d.id == decoy_id)
-        {
-            d.dry_run = dry_run;
-        }
         ready(Ok(()))
     }
 
@@ -1419,21 +1536,9 @@ impl Store for MemoryStore {
         until: i64,
         limit: usize,
     ) -> StoreFuture<'_, Vec<CaptureEvent>> {
-        let mut out: Vec<CaptureEvent> = self
-            .lock()
-            .events
-            .iter()
-            .filter(|e| e.tenant_id.as_deref() == Some(tenant_id) && e.ts >= since && e.ts < until)
-            .cloned()
-            .collect();
-        // One row per (tenant, sending identity, event_id), as in Postgres:
-        // one sensor cannot pre-claim another sensor's event ids.
-        let source = |e: &CaptureEvent| e.source.as_ref().map(|s| (s.kind, s.id.clone()));
-        let mut seen = std::collections::HashSet::new();
-        out.retain(|e| seen.insert((source(e), e.event_id.clone())));
-        out.sort_by(|a, b| (a.ts, &a.event_id).cmp(&(b.ts, &b.event_id)));
-        out.truncate(limit);
-        ready(Ok(out))
+        ready(Ok(self.capture_window(tenant_id, limit, |e| {
+            e.ts >= since && e.ts < until
+        })))
     }
 
     fn link_overrides(
@@ -1669,6 +1774,7 @@ impl Store for MemoryStore {
         expected: u32,
         action: &str,
         actor_id: &str,
+        page: Option<PublicPage>,
     ) -> StoreFuture<'_, bool> {
         let mut g = self.lock();
         if g.fail_writeup_action.as_deref() == Some(action) {
@@ -1681,8 +1787,38 @@ impl Store for MemoryStore {
         else {
             return ready(Ok(false));
         };
-        if g.writeups[pos].version != expected {
+        if g.writeups[pos].version != expected
+            || (w.status == WriteUpStatus::Published) != page.is_some()
+            || page
+                .as_ref()
+                .is_some_and(|p| p.slug != w.slug || p.version != w.version)
+        {
             return ready(Ok(false));
+        }
+        if matches!(
+            w.status,
+            WriteUpStatus::Published | WriteUpStatus::Withdrawn
+        ) {
+            if page.is_some()
+                && g.public_pages.iter().any(|(t, id, p)| {
+                    p.slug == w.slug && (t != &w.tenant_id || id != &w.writeup_id)
+                })
+            {
+                return ready(Ok(false));
+            }
+            if w.status == WriteUpStatus::Withdrawn && g.fail_page_removal {
+                return ready(Err(StoreError("page store unavailable".into())));
+            }
+            g.public_pages
+                .retain(|(t, id, _)| t != &w.tenant_id || id != &w.writeup_id);
+            if let Some(page) = page {
+                g.public_pages
+                    .push((w.tenant_id.clone(), w.writeup_id.clone(), page));
+            }
+            g.page_purges.retain(|_, s| s != &w.slug);
+            g.next_purge_id += 1;
+            let id = g.next_purge_id;
+            g.page_purges.insert(id, w.slug.clone());
         }
         g.writeup_versions.push((
             w.tenant_id.clone(),
@@ -1712,40 +1848,23 @@ impl Store for MemoryStore {
         ready(Ok(out))
     }
 
-    fn put_public_page(
+    fn pending_page_purges(
         &self,
-        tenant_id: &str,
-        writeup_id: &str,
-        page: PublicPage,
-    ) -> StoreFuture<'_, bool> {
-        let mut g = self.lock();
-        if g.public_pages
+        slug: Option<String>,
+        limit: usize,
+    ) -> StoreFuture<'_, Vec<(i64, String)>> {
+        ready(Ok(self
+            .lock()
+            .page_purges
             .iter()
-            .any(|(_, w, p)| p.slug == page.slug && w != writeup_id)
-        {
-            return ready(Ok(false));
-        }
-        // Written by version: an older snapshot never replaces a newer one.
-        if g.public_pages
-            .iter()
-            .any(|(t, w, p)| t == tenant_id && w == writeup_id && p.version > page.version)
-        {
-            return ready(Ok(true));
-        }
-        g.public_pages
-            .retain(|(t, w, _)| !(t == tenant_id && w == writeup_id));
-        g.public_pages
-            .push((tenant_id.into(), writeup_id.into(), page));
-        ready(Ok(true))
+            .filter(|(_, s)| slug.as_ref().is_none_or(|wanted| wanted == *s))
+            .take(limit)
+            .map(|(id, s)| (*id, s.clone()))
+            .collect()))
     }
 
-    fn remove_public_page(&self, tenant_id: &str, writeup_id: &str) -> StoreFuture<'_, ()> {
-        if self.lock().fail_page_removal {
-            return ready(Err(StoreError("page store unavailable".into())));
-        }
-        self.lock()
-            .public_pages
-            .retain(|(t, w, _)| !(t == tenant_id && w == writeup_id));
+    fn finish_page_purge(&self, id: i64) -> StoreFuture<'_, ()> {
+        self.lock().page_purges.remove(&id);
         ready(Ok(()))
     }
 

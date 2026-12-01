@@ -205,6 +205,24 @@ pub struct JobRecord {
     pub leased_until: Option<i64>,
 }
 
+pub struct JobAckState {
+    pub job: JobRecord,
+    pub receipt: Option<String>,
+    pub superseded: bool,
+}
+
+/// Projection and audit record committed together with a host's receipt.
+pub struct JobCompletion {
+    pub result: String,
+    pub status: &'static str,
+    pub expected_state: DecoyState,
+    pub expected_generation: u32,
+    pub target: Option<DecoyState>,
+    pub generation: u32,
+    pub dry_run: bool,
+    pub audit: AuditRecord,
+}
+
 /// An analyst decision on one link of one attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkOverride {
@@ -303,6 +321,9 @@ pub trait Store: Send + Sync {
     /// Decoys that are not destroyed, for the concurrency cap.
     fn count_live_decoys(&self, tenant_id: &str) -> StoreFuture<'_, u32>;
 
+    /// A rejected create released its slot. Recovery requires a newly admitted launch.
+    fn rejected_create(&self, tenant: &str, decoy: &str) -> StoreFuture<'_, bool>;
+
     fn insert_job(&self, job: JobRecord) -> StoreFuture<'_, ()>;
 
     /// Find an earlier job by idempotency key, so retries do not duplicate work.
@@ -341,26 +362,16 @@ pub trait Store: Send + Sync {
         take_unplaced: bool,
     ) -> StoreFuture<'_, Vec<JobRecord>>;
 
-    /// Close a job leased by `host_id`. Returns the job, or `None` when it is
-    /// not leased by that host.
-    fn finish_job(
+    /// Reads the original job and canonical result, scoped to its assigned host.
+    fn job_for_ack(
         &self,
-        tenant_id: &str,
-        host_id: &str,
-        job_id: &str,
-        status: &str,
-    ) -> StoreFuture<'_, Option<JobRecord>>;
+        tenant: &str,
+        host: &str,
+        id: &str,
+    ) -> StoreFuture<'_, Option<JobAckState>>;
 
-    /// Compare-and-set a decoy's state. Returns false if it was not `from`.
-    fn set_decoy_state(
-        &self,
-        tenant_id: &str,
-        decoy_id: &str,
-        from: DecoyState,
-        to: DecoyState,
-        bump_generation: bool,
-        now: i64,
-    ) -> StoreFuture<'_, bool>;
+    /// Atomically close a leased job, project the decoy and queue its audit.
+    fn complete_job(&self, completion: JobCompletion) -> StoreFuture<'_, bool>;
 
     /// Stamped capture events for a tenant with `since <= ts < until`,
     /// oldest first, at most `limit`. Attempts are built from these (#25).
@@ -372,25 +383,29 @@ pub trait Store: Send + Sync {
         limit: usize,
     ) -> StoreFuture<'_, Vec<CaptureEvent>>;
 
-    /// Events strictly after `after` in `(ts, event_id)` order, with
+    /// Events after a source-qualified cursor (legacy cursors replay their boundary), with
     /// `ts < until`, oldest first, at most `limit`. Lets a reader continue
     /// past a cut even when more than `limit` events share one millisecond
     /// (#13). The default reads the cursor's millisecond (at most
     /// [`MAX_EVENTS_PER_MS`] events, and refuses rather than answer wrongly
-    /// beyond that), then the rest; stores that can compare
-    /// `(ts, event_id)` directly override it.
+    /// beyond that), then the rest; stores with native keyset pagination override it.
     fn events_after(
         &self,
         tenant_id: &str,
-        after: (i64, String),
+        after: foiled_core::capture::EventCursor,
         until: i64,
         limit: usize,
     ) -> StoreFuture<'_, Vec<CaptureEvent>> {
         let tenant_id = tenant_id.to_string();
         Box::pin(async move {
-            let (ts, id) = after;
+            let ts = after.ts;
             let same_ms = self
-                .events_between(&tenant_id, ts, (ts + 1).min(until), MAX_EVENTS_PER_MS + 1)
+                .events_between(
+                    &tenant_id,
+                    ts,
+                    (ts.saturating_add(1)).min(until),
+                    MAX_EVENTS_PER_MS + 1,
+                )
                 .await?;
             if same_ms.len() > MAX_EVENTS_PER_MS {
                 return Err(StoreError(format!(
@@ -399,12 +414,12 @@ pub trait Store: Send + Sync {
             }
             let mut out: Vec<CaptureEvent> = same_ms
                 .into_iter()
-                .filter(|e| e.event_id > id)
+                .filter(|e| after.precedes(e))
                 .take(limit)
                 .collect();
-            if out.len() < limit && ts + 1 < until {
+            if out.len() < limit && ts.saturating_add(1) < until {
                 out.extend(
-                    self.events_between(&tenant_id, ts + 1, until, limit - out.len())
+                    self.events_between(&tenant_id, ts.saturating_add(1), until, limit - out.len())
                         .await?,
                 );
             }
@@ -819,14 +834,16 @@ pub trait Store: Send + Sync {
         limit: usize,
     ) -> StoreFuture<'_, Vec<foiled_core::writeup::WriteUp>>;
 
-    /// Replace a write-up if its stored version is `expected`, and append
-    /// the new version row, together. False, writing nothing, otherwise.
+    /// CAS the write-up, append history and update its public snapshot in one commit.
+    /// Publishing requires a matching page. Publication and withdrawal also
+    /// enqueue a cache purge. A stale version or occupied slug changes nothing.
     fn update_writeup(
         &self,
         writeup: foiled_core::writeup::WriteUp,
         expected: u32,
         action: &str,
         actor_id: &str,
+        page: Option<foiled_core::writeup::PublicPage>,
     ) -> StoreFuture<'_, bool>;
 
     /// Every version, oldest first.
@@ -836,16 +853,14 @@ pub trait Store: Send + Sync {
         writeup_id: &str,
     ) -> StoreFuture<'_, Vec<WriteUpVersion>>;
 
-    /// Store the public snapshot of a write-up, replacing an earlier one
-    /// for the same write-up. False when another write-up holds the slug.
-    fn put_public_page(
+    /// Pending purge generations, oldest first. Completion fences on the id
+    /// so a purge in flight cannot acknowledge a subsequent withdrawal.
+    fn pending_page_purges(
         &self,
-        tenant_id: &str,
-        writeup_id: &str,
-        page: foiled_core::writeup::PublicPage,
-    ) -> StoreFuture<'_, bool>;
-
-    fn remove_public_page(&self, tenant_id: &str, writeup_id: &str) -> StoreFuture<'_, ()>;
+        slug: Option<String>,
+        limit: usize,
+    ) -> StoreFuture<'_, Vec<(i64, String)>>;
+    fn finish_page_purge(&self, id: i64) -> StoreFuture<'_, ()>;
 
     /// The page for a slug if it is visible at `now`. Not tenant scoped:
     /// public pages hold no tenant data, and this is the only read the
@@ -889,14 +904,6 @@ pub trait Store: Send + Sync {
         heartbeat: serde_json::Value,
         clock_skew_ms: i64,
         now: i64,
-    ) -> StoreFuture<'_, ()>;
-
-    /// Mark whether a decoy was last built on the recording runtime (#91).
-    fn set_decoy_dry_run(
-        &self,
-        tenant_id: &str,
-        decoy_id: &str,
-        dry_run: bool,
     ) -> StoreFuture<'_, ()>;
 
     /// Remember the runtime an agent named in its heartbeat (#91).

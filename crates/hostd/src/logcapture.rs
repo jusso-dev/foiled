@@ -108,6 +108,7 @@ pub fn line_to_event(decoy_id: &str, params: &DecoyParams, line: &str) -> Option
     }
     let port = params.listen_ports.first().map(|p| p.port);
     let base = |channel, severity, data, hook| CaptureEvent {
+        multiple_senders: false,
         event_id: event_id(decoy_id, params.generation, line),
         ts,
         decoy_id: decoy_id.to_string(),

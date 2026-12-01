@@ -2,6 +2,9 @@
 //! (#31). These are the API tests sketched in `docs/deploy/edge-sensor.md`:
 //! a sensor certificate can only ever act as that sensor, in its tenant.
 
+#[path = "common/pinned_demo.rs"]
+mod pinned_demo;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -60,6 +63,7 @@ fn harness_with(issuer: bool) -> H {
     let clock = Arc::new(AtomicI64::new(NOW));
     let c = clock.clone();
     let mut state = AppState::new(store.clone(), Arc::new(move || c.load(Ordering::SeqCst)));
+    pinned_demo::install(&mut state);
     state.job_signer = Some(Arc::new(JobSigner::from_seed_hex("k1", SEED).unwrap()));
     let fake = Arc::new(FakeIssuer::new());
     if issuer {

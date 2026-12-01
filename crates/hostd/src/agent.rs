@@ -3,14 +3,15 @@
 
 use std::sync::Arc;
 
-use foiled_core::agent::{Heartbeat, JobOutcome, JobResult, SandboxRuntime};
+use foiled_core::agent::{Heartbeat, JobBody, JobKind, JobOutcome, JobResult, SandboxRuntime};
 use foiled_core::capture::{CaptureEvent, MAX_BATCH};
 
-use crate::buffer::OfflineBuffer;
+use crate::buffer::SharedBuffer;
 use crate::client::{ClientError, ControlPlane};
 use crate::executor;
-use crate::gate::JobGate;
+use crate::gate::{JobGate, Rejection};
 use crate::runtime::Runtime;
+use foiled_core::decoy::DecoyState;
 
 pub struct Agent {
     pub host_id: String,
@@ -20,12 +21,10 @@ pub struct Agent {
     /// runtime marks every job result as a dry run.
     pub sandbox_runtime: SandboxRuntime,
     pub cp: ControlPlane,
-    pub buffer: OfflineBuffer,
+    pub buffer: SharedBuffer,
     pub publicly_exposed: bool,
     pub kvm_present: bool,
     pub state_dir: std::path::PathBuf,
-    /// Run parameters of decoys this agent built, for log capture.
-    pub decoys: std::collections::HashMap<String, foiled_core::agent::DecoyParams>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -39,62 +38,112 @@ impl Agent {
     /// reported back so the control plane can audit them.
     pub async fn run_jobs(&mut self, now: i64) -> Result<TickReport, ClientError> {
         let mut report = TickReport::default();
+        let started = std::time::Instant::now();
+        let clock = || now.saturating_add(started.elapsed().as_millis() as i64);
+        for (job, saved) in self.gate.replays.pending() {
+            let result = match saved {
+                Some(result) => result,
+                None => {
+                    let rt = self.runtime.clone();
+                    let interrupted = job.clone();
+                    let mut result = tokio::task::spawn_blocking(move || {
+                        recover_interrupted(rt.as_ref(), &interrupted)
+                    })
+                    .await
+                    .map_err(unavailable)?
+                    .map_err(unavailable)?;
+                    result.dry_run = self.sandbox_runtime == SandboxRuntime::Fake;
+                    self.gate
+                        .replays
+                        .record(&job, Some(result.clone()), clock())
+                        .map_err(unavailable)?;
+                    result
+                }
+            };
+            self.report_result(&job, &result, clock()).await?;
+        }
+
         for signed in self.cp.lease().await? {
-            let result = match self.gate.admit(&signed, now) {
+            let (job, result) = match self.gate.admit(&signed, clock()) {
                 Ok(job) => {
                     report.executed += 1;
                     let rt = self.runtime.clone();
-                    let (decoy_id, params) = (job.decoy_id.clone(), job.decoy.clone());
-                    let mut result =
-                        tokio::task::spawn_blocking(move || executor::execute(rt.as_ref(), &job))
-                            .await
-                            .map_err(|e| ClientError::Unavailable(e.to_string()))?;
+                    let admitted = job.clone();
+                    let mut result = tokio::task::spawn_blocking(move || {
+                        executor::execute(rt.as_ref(), &admitted)
+                    })
+                    .await
+                    .map_err(unavailable)?;
                     result.dry_run = self.sandbox_runtime == SandboxRuntime::Fake;
-                    match (result.decoy_state, params) {
-                        (Some(foiled_core::decoy::DecoyState::Healthy), Some(p)) => {
-                            self.decoys.insert(decoy_id, p);
-                        }
-                        (
-                            Some(
-                                foiled_core::decoy::DecoyState::Stopped
-                                | foiled_core::decoy::DecoyState::Quarantined
-                                | foiled_core::decoy::DecoyState::Failed
-                                | foiled_core::decoy::DecoyState::Destroyed,
-                            ),
-                            _,
-                        ) => {
-                            self.decoys.remove(&decoy_id);
-                        }
-                        _ => {}
-                    }
-                    result
+                    (job, result)
                 }
+                Err(Rejection::Journal(e)) => return Err(unavailable(e)),
                 Err(rejection) => {
+                    // Neither an unverified job ID nor another host's job can
+                    // authorise a terminal acknowledgement.
+                    let Ok(job) = self.gate.keys.verify(&signed) else {
+                        continue;
+                    };
+                    if job.host_id != self.host_id {
+                        continue;
+                    }
+                    if let Some(result) = self.gate.replays.saved_result(&job) {
+                        self.report_result(&job, &result, clock()).await?;
+                        continue;
+                    }
                     report.rejected += 1;
-                    // Only report jobs we can name; a forged body has no trusted id.
-                    let Ok(body) = serde_json::from_str::<serde_json::Value>(&signed.body) else {
-                        continue;
+                    // A legacy tombstone has no execution outcome. Never
+                    // turn it into a claim that a guest was never started.
+                    let (outcome, detail) = if rejection == Rejection::Replay {
+                        (
+                            JobOutcome::Failed,
+                            "replay journal has no recoverable outcome; inspect runtime".into(),
+                        )
+                    } else {
+                        (JobOutcome::Rejected, rejection.to_string())
                     };
-                    let Some(job_id) = body["job_id"].as_str() else {
-                        continue;
-                    };
-                    JobResult {
-                        job_id: job_id.to_string(),
-                        outcome: JobOutcome::Rejected,
+                    let result = JobResult {
+                        job_id: job.job_id.clone(),
+                        outcome,
+                        detail: Some(detail),
                         decoy_state: None,
-                        detail: Some(rejection.to_string()),
                         dry_run: false,
                         failure_code: None,
-                    }
+                    };
+                    (job, result)
                 }
             };
-            match self.cp.ack(&result).await {
-                // A refused ack (for example a forged job id) is not retried.
-                Ok(()) | Err(ClientError::Refused(..)) => {}
-                Err(e) => return Err(e),
-            }
+            self.gate
+                .replays
+                .record(&job, Some(result.clone()), clock())
+                .map_err(unavailable)?;
+            self.report_result(&job, &result, clock()).await?;
         }
         Ok(report)
+    }
+
+    async fn report_result(
+        &mut self,
+        job: &JobBody,
+        result: &JobResult,
+        now: i64,
+    ) -> Result<(), ClientError> {
+        if let Err(e) = self.cp.ack(result).await {
+            if matches!(e, ClientError::Refused(404 | 409, _)) {
+                // Keep the receipt for operator reconciliation and retry
+                // without blocking every other lifecycle action on the host.
+                eprintln!(
+                    "foiled-hostd: unresolved acknowledgement for {}: {e}",
+                    job.job_id
+                );
+                return Ok(());
+            }
+            return Err(e);
+        }
+        self.gate
+            .replays
+            .acknowledged(job, result, now)
+            .map_err(unavailable)
     }
 
     /// Queue a capture envelope locally. Sending happens in [`Agent::flush`].
@@ -119,16 +168,23 @@ impl Agent {
     /// Delivery is at least once. Ingest is idempotent on `event_id`, so a
     /// resend after a crash or a split batch creates no duplicates.
     pub async fn flush(&mut self) -> Result<usize, ClientError> {
+        self.flush_batches(usize::MAX).await
+    }
+
+    /// Limit a poll tick's work even when new evidence keeps arriving.
+    pub async fn flush_batches(&mut self, max_batches: usize) -> Result<usize, ClientError> {
         let unavailable = |e: std::io::Error| ClientError::Unavailable(e.to_string());
         let mut sent = 0;
-        loop {
-            let peeked = self.buffer.peek_batch(MAX_BATCH).map_err(unavailable)?;
+        for _ in 0..max_batches {
+            let (head, peeked) = self.buffer.peek_batch(MAX_BATCH).map_err(unavailable)?;
             if peeked.raw_lines == 0 {
                 return Ok(sent);
             }
             if peeked.items.is_empty() {
                 // Segment held only corrupt lines; drop them so flush does not stall.
-                self.buffer.commit(peeked.raw_lines).map_err(unavailable)?;
+                self.buffer
+                    .commit(head, peeked.raw_lines)
+                    .map_err(unavailable)?;
                 self.buffer.note_dropped(peeked.corrupt);
                 continue;
             }
@@ -145,7 +201,9 @@ impl Agent {
                                 committed_lines = *line_after;
                             }
                             Err(e) if e.is_identity_problem() => {
-                                self.buffer.commit(committed_lines).map_err(unavailable)?;
+                                self.buffer
+                                    .commit(head, committed_lines)
+                                    .map_err(unavailable)?;
                                 return Err(e);
                             }
                             Err(e @ ClientError::Refused(..)) => {
@@ -159,7 +217,9 @@ impl Agent {
                                 committed_lines = *line_after;
                             }
                             Err(e) => {
-                                self.buffer.commit(committed_lines).map_err(unavailable)?;
+                                self.buffer
+                                    .commit(head, committed_lines)
+                                    .map_err(unavailable)?;
                                 return Err(e);
                             }
                         }
@@ -167,12 +227,15 @@ impl Agent {
                 }
                 Err(e) => return Err(e),
             }
-            self.buffer.commit(peeked.raw_lines).map_err(unavailable)?;
+            self.buffer
+                .commit(head, peeked.raw_lines)
+                .map_err(unavailable)?;
             if peeked.corrupt > 0 {
                 self.buffer.note_dropped(peeked.corrupt);
             }
             sent += batch.len() - refused;
         }
+        Ok(sent)
     }
 
     pub fn heartbeat_body(&self, now: i64) -> Heartbeat {
@@ -183,6 +246,7 @@ impl Agent {
             publicly_exposed: self.publicly_exposed,
             free_disk_bytes: fs4::available_space(&self.state_dir).unwrap_or(0),
             running_decoys: self.runtime.running(),
+            deadline_stops: self.runtime.deadline_stops(),
             host_time: now,
             buffered_events: self.buffer.len().unwrap_or(0),
             dropped_events: self.buffer.dropped(),
@@ -191,6 +255,49 @@ impl Agent {
     }
 
     pub async fn heartbeat(&self, now: i64) -> Result<(), ClientError> {
-        self.cp.heartbeat(&self.heartbeat_body(now)).await
+        let hb = self.heartbeat_body(now);
+        self.cp.heartbeat(&hb).await?;
+        self.runtime.acknowledge_deadline_stops(&hb.deadline_stops);
+        Ok(())
     }
+}
+
+fn unavailable(e: impl std::fmt::Display) -> ClientError {
+    ClientError::Unavailable(e.to_string())
+}
+
+/// Reconstruct a terminal result only when the runtime can prove its
+/// postcondition. Never repeat an interrupted destructive operation.
+fn recover_interrupted(rt: &dyn Runtime, job: &JobBody) -> crate::runtime::RtResult<JobResult> {
+    let guests = rt.guests()?;
+    let observed = guests.iter().find(|g| g.decoy_id == job.decoy_id);
+    let state = match (job.kind, observed) {
+        (JobKind::DecoyCreate | JobKind::DecoyRotate | JobKind::DecoyReset, Some(g))
+            if g.running && g.job_id.as_ref() == Some(&job.job_id) && g.params == job.decoy =>
+        {
+            Some(DecoyState::Healthy)
+        }
+        (JobKind::DecoyDestroy, None) => Some(DecoyState::Destroyed),
+        (JobKind::DecoyStop, g) if !g.is_some_and(|x| x.running) => Some(DecoyState::Stopped),
+        _ => None,
+    };
+    Ok(JobResult {
+        job_id: job.job_id.clone(),
+        outcome: if state.is_some() {
+            JobOutcome::Succeeded
+        } else {
+            JobOutcome::Failed
+        },
+        decoy_state: state,
+        dry_run: false,
+        failure_code: None,
+        detail: Some(
+            if state.is_some() {
+                "reconciled after interrupted execution"
+            } else {
+                "interrupted execution; runtime cannot confirm outcome"
+            }
+            .into(),
+        ),
+    })
 }

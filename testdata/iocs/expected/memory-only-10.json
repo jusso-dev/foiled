@@ -25,6 +25,15 @@
   "event_ids": [
     "mem-05"
   ],
+  "event_refs": [
+    {
+      "event_id": "mem-05",
+      "source": {
+        "kind": "host",
+        "id": "host-1"
+      }
+    }
+  ],
   "extracted_from": [
     "dns:data.query"
   ],

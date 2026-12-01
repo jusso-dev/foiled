@@ -2,8 +2,7 @@
 //!
 //! Rebuilds always destroy the guest and create a fresh one from the pinned
 //! artefact; a compromised guest is never restarted from its disk. If a
-//! containment step fails the decoy is left stopped and unpublished, and the
-//! result says so.
+//! containment step fails, report only the state established before failure.
 
 use foiled_core::agent::{JobBody, JobKind, JobOutcome, JobResult};
 use foiled_core::decoy::DecoyState;
@@ -41,15 +40,15 @@ fn compromised(job: &JobBody) -> bool {
 /// Stop, flush capture, take a forensic snapshot when the reason suggests
 /// compromise (best effort), destroy. Returns an error only for steps that
 /// matter for containment.
-fn tear_down(rt: &dyn Runtime, job: &JobBody) -> Result<(), RuntimeError> {
+fn tear_down(rt: &dyn Runtime, job: &JobBody) -> Result<(), (Option<DecoyState>, RuntimeError)> {
     let id = job.decoy_id.as_str();
-    rt.stop(id)?;
+    rt.stop(id).map_err(|e| (None, e))?;
     // Evidence steps are best effort: losing them must not block containment.
     let _ = rt.capture_flush(id);
     if compromised(job) {
         let _ = rt.snapshot(id, SnapshotKind::Forensic);
     }
-    rt.destroy(id)
+    rt.destroy(id).map_err(|e| (Some(DecoyState::Stopped), e))
 }
 
 fn build(rt: &dyn Runtime, job: &JobBody) -> Result<(), RuntimeError> {
@@ -58,6 +57,7 @@ fn build(rt: &dyn Runtime, job: &JobBody) -> Result<(), RuntimeError> {
         .clone()
         .ok_or_else(|| RuntimeError::new("job has no run parameters"))?;
     rt.create(&DecoySpec {
+        job_id: job.job_id.clone(),
         decoy_id: job.decoy_id.clone(),
         params,
     })?;
@@ -70,13 +70,16 @@ pub fn execute(rt: &dyn Runtime, job: &JobBody) -> JobResult {
         JobKind::DecoyCreate => match build(rt, job) {
             Ok(()) => ok(job, Some(DecoyState::Healthy)),
             Err(e) => {
-                let _ = rt.stop(id);
-                failed(job, Some(DecoyState::Failed), e)
+                let stopped = rt.stop(id).is_ok();
+                failed(job, stopped.then_some(DecoyState::Failed), e)
             }
         },
         JobKind::DecoyStart => match rt.start(id) {
             Ok(()) => ok(job, Some(DecoyState::Healthy)),
-            Err(e) => failed(job, Some(DecoyState::Failed), e),
+            Err(e) => {
+                let stopped = rt.stop(id).is_ok();
+                failed(job, stopped.then_some(DecoyState::Failed), e)
+            }
         },
         JobKind::DecoyStop => match rt.stop(id) {
             Ok(()) => ok(job, Some(DecoyState::Stopped)),
@@ -91,8 +94,8 @@ pub fn execute(rt: &dyn Runtime, job: &JobBody) -> JobResult {
             };
             // A compromised predecessor is contained even when no successor
             // can start: stopped, snapshotted and destroyed first.
-            if let Err(e) = tear_down(rt, job) {
-                return failed(job, Some(DecoyState::Stopped), e);
+            if let Err((state, e)) = tear_down(rt, job) {
+                return failed(job, state, e);
             }
             if let Err(e) = checked {
                 return failed(job, Some(DecoyState::Failed), e);
@@ -100,8 +103,8 @@ pub fn execute(rt: &dyn Runtime, job: &JobBody) -> JobResult {
             match build(rt, job) {
                 Ok(()) => ok(job, Some(DecoyState::Healthy)),
                 Err(e) => {
-                    let _ = rt.stop(id);
-                    failed(job, Some(DecoyState::Failed), e)
+                    let stopped = rt.stop(id).is_ok();
+                    failed(job, stopped.then_some(DecoyState::Failed), e)
                 }
             }
         }
@@ -115,7 +118,7 @@ pub fn execute(rt: &dyn Runtime, job: &JobBody) -> JobResult {
         }
         JobKind::DecoyDestroy => match tear_down(rt, job) {
             Ok(()) => ok(job, Some(DecoyState::Destroyed)),
-            Err(e) => failed(job, Some(DecoyState::Stopped), e),
+            Err((state, e)) => failed(job, state, e),
         },
         JobKind::DecoySnapshot => match rt.snapshot(id, SnapshotKind::Forensic) {
             Ok(_) => ok(job, None),
@@ -127,7 +130,11 @@ pub fn execute(rt: &dyn Runtime, job: &JobBody) -> JobResult {
         },
         JobKind::HostDrain => {
             let mut last = None;
-            for d in rt.running() {
+            let running = match rt.running_now() {
+                Ok(running) => running,
+                Err(e) => return failed(job, None, e),
+            };
+            for d in running {
                 if let Err(e) = rt.stop(&d) {
                     last = Some(e);
                 }
@@ -391,7 +398,7 @@ mod tests {
         assert_eq!(r.outcome, JobOutcome::Failed);
         assert_eq!(r.detail.as_deref(), Some("injected failure"));
         assert_eq!(r.failure_code, None, "the stop failure, not the preflight");
-        assert_eq!(r.decoy_state, Some(DecoyState::Stopped));
+        assert_eq!(r.decoy_state, None);
         assert_eq!(rt.0.calls(), vec![Call::Stop("d1".into())]);
     }
 }

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::capture::{CaptureEvent, Channel, HookStage};
+use crate::capture::{CaptureEvent, Channel, EventRef, HookStage, Source};
 use crate::catalogue::DecoyKind;
 use crate::enrichment::NoiseFacts;
 
@@ -124,6 +124,9 @@ pub struct Attempt {
     pub catalogue_id: String,
     pub decoy_kind: DecoyKind,
     pub sensor_id: Option<String>,
+    /// Authenticated sender of every event in this attempt. Absent in older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
     pub src: String,
     pub first_seen: i64,
     pub last_seen: i64,
@@ -136,6 +139,64 @@ pub struct Attempt {
     pub campaign_id: Option<String>,
     pub labels: BTreeMap<String, String>,
     pub noise: Option<NoiseScore>,
+}
+
+/// Index evidence using the owner, decoy and sending identity. A legacy attempt
+/// without a sender can resolve an ID only when exactly one candidate matches.
+type EvidenceKey<'a> = (&'a str, &'a str, &'a str, Option<&'a Source>);
+
+pub struct EventIndex<'a> {
+    events: BTreeMap<EvidenceKey<'a>, &'a CaptureEvent>,
+}
+
+impl<'a> EventIndex<'a> {
+    pub fn new(events: &'a [CaptureEvent]) -> Self {
+        Self {
+            events: events
+                .iter()
+                .map(|e| {
+                    (
+                        (
+                            e.tenant_id.as_deref().unwrap_or_default(),
+                            e.decoy_id.as_str(),
+                            e.event_id.as_str(),
+                            e.source.as_ref(),
+                        ),
+                        e,
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    pub fn for_attempt(&self, attempt: &Attempt) -> Vec<&'a CaptureEvent> {
+        let tenant = attempt.tenant_id.as_str();
+        let decoy = attempt.decoy_id.as_str();
+        attempt
+            .event_ids
+            .iter()
+            .filter_map(|id| {
+                let key = (tenant, decoy, id.as_str(), attempt.source.as_ref());
+                if attempt.source.is_some() {
+                    return self.events.get(&key).copied();
+                }
+                let mut matches = self
+                    .events
+                    .range(key..)
+                    .take_while(|((t, d, i, _), _)| (*t, *d, *i) == (tenant, decoy, id.as_str()))
+                    .map(|(_, e)| *e)
+                    .filter(|e| {
+                        attempt.sensor_id.as_ref().is_none_or(|id| {
+                            e.source.as_ref().is_some_and(|s| {
+                                s.kind == crate::capture::SourceKind::Sensor && &s.id == id
+                            })
+                        })
+                    });
+                let only = matches.next()?;
+                matches.next().is_none().then_some(only)
+            })
+            .collect()
+    }
 }
 
 /// Channels whose `src` is the attacker. Egress, DNS, process and file
@@ -164,8 +225,41 @@ fn attempt_id(tenant: &str, decoy: &str, src: &str, first_event: &str) -> String
     format!("att_{}", hex::encode(&h[..12]))
 }
 
+fn capture_attempt_id(e: &CaptureEvent, tenant: &str, multiple_senders: bool) -> String {
+    if !multiple_senders {
+        return attempt_id(tenant, &e.decoy_id, &e.src.ip, &e.event_id);
+    }
+    // The legacy ID cannot identify a sender for this decoy. Give every sender
+    // a new ID so an old analyst decision is never attached to the wrong one.
+    let identity = (
+        "sender-scoped-attempt-v2",
+        tenant,
+        &e.decoy_id,
+        &e.src.ip,
+        &e.source,
+        &e.event_id,
+    );
+    let digest = Sha256::digest(serde_json::to_vec(&identity).expect("string tuple serialises"));
+    format!("att_{}", hex::encode(&digest[..12]))
+}
+
+pub fn multi_sender_decoys(events: &[CaptureEvent]) -> BTreeSet<(&str, &str)> {
+    let mut first = BTreeMap::new();
+    let mut multiple = BTreeSet::new();
+    for e in events {
+        let decoy = (
+            e.tenant_id.as_deref().unwrap_or_default(),
+            e.decoy_id.as_str(),
+        );
+        if first.entry(decoy).or_insert(&e.source) != &&e.source || e.multiple_senders {
+            multiple.insert(decoy);
+        }
+    }
+    multiple
+}
+
 /// Extra signals computed elsewhere (matchers, YARA, canaries), by event id.
-pub type ExtraSignals = BTreeMap<String, Vec<StateSignal>>;
+pub type ExtraSignals = BTreeMap<EventRef, Vec<StateSignal>>;
 
 /// Group events into attempts. Events must belong to one tenant. Output is
 /// sorted by `first_seen`, then id. Guest-side events that fall outside
@@ -175,27 +269,33 @@ pub fn group(
     idle_gap_ms: i64,
     extra: &ExtraSignals,
 ) -> (Vec<Attempt>, Vec<String>) {
+    let multiple = multi_sender_decoys(events);
     let mut sorted: Vec<&CaptureEvent> = events.iter().collect();
-    sorted.sort_by(|a, b| (a.ts, &a.event_id).cmp(&(b.ts, &b.event_id)));
+    sorted.sort_by(|a, b| a.cmp_capture_order(b));
 
     let mut attempts: Vec<Attempt> = Vec::new();
     // (decoy, src) -> index of the open attempt
-    let mut open: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut open: BTreeMap<_, usize> = BTreeMap::new();
     let mut orphans = Vec::new();
 
     for e in sorted {
         let tenant = e.tenant_id.clone().unwrap_or_default();
         let idx = if attacker_facing(e.channel) {
-            let key = (e.decoy_id.clone(), e.src.ip.clone());
+            let key = (&e.decoy_id, &e.src.ip, &e.source);
             match open.get(&key) {
                 Some(&i) if e.ts - attempts[i].last_seen <= idle_gap_ms => i,
                 _ => {
                     attempts.push(Attempt {
-                        attempt_id: attempt_id(&tenant, &e.decoy_id, &e.src.ip, &e.event_id),
+                        attempt_id: capture_attempt_id(
+                            e,
+                            &tenant,
+                            multiple.contains(&(tenant.as_str(), e.decoy_id.as_str())),
+                        ),
                         tenant_id: tenant,
                         decoy_id: e.decoy_id.clone(),
                         catalogue_id: e.catalogue_id.clone(),
                         decoy_kind: e.decoy_kind,
+                        source: e.source.clone(),
                         sensor_id: e
                             .source
                             .as_ref()
@@ -229,7 +329,11 @@ pub fn group(
             let candidate = attempts
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| a.decoy_id == e.decoy_id && e.ts - a.last_seen <= idle_gap_ms)
+                .filter(|(_, a)| {
+                    a.decoy_id == e.decoy_id
+                        && a.source == e.source
+                        && e.ts - a.last_seen <= idle_gap_ms
+                })
                 .max_by_key(|(_, a)| a.last_seen)
                 .map(|(i, _)| i);
             match candidate {
@@ -264,7 +368,7 @@ pub fn group(
         }
         let signals = signal_of(e)
             .into_iter()
-            .chain(extra.get(&e.event_id).into_iter().flatten().copied());
+            .chain(extra.get(&e.event_ref()).into_iter().flatten().copied());
         for s in signals {
             let next = s.implies();
             if next > a.state {
@@ -521,7 +625,7 @@ mod tests {
             "203.0.113.7",
             "application",
         )]);
-        let extra = ExtraSignals::from([("e1".to_string(), vec![StateSignal::Matcher])]);
+        let extra = ExtraSignals::from([(events[0].event_ref(), vec![StateSignal::Matcher])]);
         let (a, _) = group(&events, DEFAULT_IDLE_GAP_MS, &extra);
         assert_eq!(a[0].state, AttemptState::Exploit);
         assert_eq!(a[0].state_history[1].signal, StateSignal::Matcher);

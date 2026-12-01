@@ -8,6 +8,8 @@
 //! connections the operator drops in `DOCKER-USER` (see
 //! `docs/mvp-walkthrough.md`). Images are run by digest only.
 
+use foiled_core::agent::DeadlineStop;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -16,7 +18,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::egress::{self, Cidr, Coverage, Family, Target};
-use crate::runtime::{DecoySpec, ExecMeta, RtResult, Runtime, RuntimeError, SnapshotKind};
+use crate::runtime::{DecoySpec, ExecMeta, Guest, RtResult, Runtime, RuntimeError, SnapshotKind};
 
 /// Which firewall listing proves the decoy network's egress block.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -215,7 +217,7 @@ pub fn container_name(decoy_id: &str) -> String {
     format!("foiled-{decoy_id}")
 }
 
-/// Arguments for `docker run`, attached to the network with ID `network`
+/// Arguments for `docker create`, attached to the network with ID `network`
 /// (the one the preflight checked). Pure, so the hardening is unit tested.
 pub fn run_args(
     cfg: &DockerConfig,
@@ -231,15 +233,19 @@ pub fn run_args(
         .split_once('@')
         .map(|(_, d)| d.to_string())
         .ok_or_else(|| RuntimeError::new("image is not pinned by digest"))?;
-    if spec.params.artefact.as_deref() != Some(digest.as_str()) {
+    let allowed_digest = spec.params.artefact.as_deref().map(|a| {
+        a.strip_prefix("module:")
+            .and_then(|m| m.rsplit_once('@'))
+            .map_or(a, |(_, digest)| digest)
+    });
+    if allowed_digest != Some(digest.as_str()) {
         return Err(RuntimeError::new(
             "image digest does not match the allow-listed artefact",
         ));
     }
     let id = &spec.decoy_id;
     let mut a: Vec<String> = [
-        "run",
-        "--detach",
+        "create",
         "--name",
         &container_name(id),
         "--read-only",
@@ -263,6 +269,15 @@ pub fn run_args(
         &format!("foiled.generation={}", spec.params.generation),
         "--label",
         &format!("foiled.catalogue={}", spec.params.catalogue_id),
+        "--label",
+        &format!("foiled.job={}", spec.job_id),
+        "--label",
+        &format!(
+            "foiled.params={}",
+            hex::encode(
+                serde_json::to_vec(&spec.params).map_err(|e| RuntimeError::new(e.to_string()))?
+            )
+        ),
     ]
     .iter()
     .map(|s| s.to_string())
@@ -287,27 +302,16 @@ pub fn run_args(
 pub struct DockerRuntime {
     pub cfg: DockerConfig,
     running: Mutex<Vec<String>>,
+    host_id: String,
+    // Presence in Docker survives process restarts. Track which observed
+    // stops this process has already reported successfully.
+    stopped: Mutex<BTreeMap<(String, u32), bool>>,
 }
 
 /// How long one preflight command may run before it counts as a failure.
 const PREFLIGHT_DEADLINE: Duration = Duration::from_secs(10);
 
-/// Run `argv` and return its stdout, or its stderr as the error.
-fn exec(argv: &[String]) -> Result<String, String> {
-    let (prog, args) = argv.split_first().ok_or("empty command")?;
-    let out = Command::new(prog)
-        .args(args)
-        .output()
-        .map_err(|e| format!("{prog}: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
-}
-
-/// Like [`exec`], but kills and reaps the command if it runs past
-/// `deadline`, so a hung `docker` or firewall listing cannot hold up a job.
+/// Drain both output pipes, kill and reap the command at its deadline.
 fn exec_deadline(argv: &[String], deadline: Duration) -> Result<String, String> {
     let (prog, args) = argv.split_first().ok_or("empty command")?;
     let mut child = Command::new(prog)
@@ -325,10 +329,21 @@ fn exec_deadline(argv: &[String], deadline: Duration) -> Result<String, String> 
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(mut p) = p {
-                let _ = p.read_to_end(&mut buf);
-            }
-            let _ = tx.send(buf);
+            let result = (|| {
+                if let Some(mut p) = p {
+                    const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
+                    p.by_ref()
+                        .take(MAX_OUTPUT + 1)
+                        .read_to_end(&mut buf)
+                        .map_err(|e| e.to_string())?;
+                    if buf.len() as u64 > MAX_OUTPUT {
+                        std::io::copy(&mut p, &mut std::io::sink()).map_err(|e| e.to_string())?;
+                        return Err("command output exceeds 4 MiB".into());
+                    }
+                }
+                Ok(buf)
+            })();
+            let _ = tx.send(result);
         });
         rx
     };
@@ -354,11 +369,11 @@ fn exec_deadline(argv: &[String], deadline: Duration) -> Result<String, String> 
         }
     };
     // Detached readers finish on their own once the pipe closes.
-    let text = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+    let text = |rx: std::sync::mpsc::Receiver<Result<Vec<u8>, String>>| {
         let left = deadline.saturating_sub(start.elapsed());
         rx.recv_timeout(left)
+            .map_err(|_| timed_out())?
             .map(|b| String::from_utf8_lossy(&b).trim().to_string())
-            .map_err(|_| timed_out())
     };
     if status.success() {
         text(out)
@@ -371,9 +386,11 @@ impl DockerRuntime {
     /// Also runs the egress preflight once and logs the result, so a missing
     /// rule shows up at start rather than at the first create. Creates still
     /// check again every time.
-    pub fn new(cfg: DockerConfig) -> Self {
+    pub fn new(cfg: DockerConfig, host_id: String) -> Self {
         let rt = DockerRuntime {
             cfg,
+            host_id,
+            stopped: Mutex::new(BTreeMap::new()),
             running: Mutex::new(Vec::new()),
         };
         match rt.verified_network() {
@@ -402,13 +419,46 @@ impl DockerRuntime {
         let argv: Vec<String> = std::iter::once("docker".to_string())
             .chain(args.iter().cloned())
             .collect();
-        exec(&argv).map_err(|e| {
+        exec_deadline(&argv, Duration::from_secs(30)).map_err(|e| {
             RuntimeError::new(format!(
                 "docker {}: {e}",
                 args.first().map(String::as_str).unwrap_or("")
             ))
         })
     }
+}
+
+fn parse_inventory(rows: &str, host_id: &str, network: &str) -> Vec<Guest> {
+    let mut guests = Vec::new();
+    for row in rows.lines() {
+        let mut f = row.split('|');
+        let cid = f.next().unwrap_or_default();
+        let name = f.next().unwrap_or_default();
+        let state = f.next().unwrap_or_default();
+        let networks = f.next().unwrap_or_default();
+        let decoy = f.next().unwrap_or_default();
+        let host = f.next().unwrap_or_default();
+        let job = f.next().unwrap_or_default();
+        let raw = f.next().unwrap_or_default();
+        // Older labelled guests only identify their dedicated lab network.
+        if decoy.is_empty()
+            || name != container_name(decoy)
+            || !(host == host_id || (host.is_empty() && networks.split(',').any(|n| n == network)))
+        {
+            continue;
+        }
+        let params = hex::decode(raw)
+            .ok()
+            .and_then(|v| serde_json::from_slice(&v).ok());
+        guests.push(Guest {
+            decoy_id: decoy.into(),
+            instance: cid.into(),
+            running: matches!(state, "running" | "paused" | "restarting"),
+            job_id: (!job.is_empty()).then(|| job.into()),
+            params,
+        });
+    }
+    guests
 }
 
 impl Runtime for DockerRuntime {
@@ -421,10 +471,18 @@ impl Runtime for DockerRuntime {
         // network instance the preflight verified, by ID.
         run_args(&self.cfg, spec, &self.cfg.network)?;
         let network = self.verified_network()?;
-        let args = run_args(&self.cfg, spec, &network)?;
+        let mut args = run_args(&self.cfg, spec, &network)?;
+        args.splice(
+            1..1,
+            ["--label".into(), format!("foiled.host={}", self.host_id)],
+        );
         let cid = self.docker(&args)?;
-        // `docker run --detach` both creates and starts; start() is a no-op.
-        self.running.lock().unwrap().push(spec.decoy_id.clone());
+        // Pull and creation can take longer than the remaining lifetime.
+        if crate::runtime::now_ms() >= spec.params.hard_deadline {
+            return Err(RuntimeError::new("guest deadline elapsed before start"));
+        }
+        self.docker(&["start".into(), cid.clone()])?;
+
         Ok(ExecMeta {
             listen_addrs: spec
                 .params
@@ -438,7 +496,7 @@ impl Runtime for DockerRuntime {
     }
 
     fn start(&self, decoy_id: &str) -> RtResult<()> {
-        // `docker run --detach` already started it. Report healthy only if
+        // Creation started the verified CID. Report healthy only if
         // the container is still running a few seconds later, so a decoy
         // that crashes on start is reported as failed.
         for _ in 0..3 {
@@ -451,7 +509,6 @@ impl Runtime for DockerRuntime {
             ]) {
                 Ok(s) => s,
                 Err(e) => {
-                    self.running.lock().unwrap().retain(|d| d != decoy_id);
                     return Err(e);
                 }
             };
@@ -505,6 +562,81 @@ impl Runtime for DockerRuntime {
         Ok(())
     }
 
+    fn guests(&self) -> RtResult<Vec<Guest>> {
+        let format = r#"{{.ID}}|{{.Names}}|{{.State}}|{{.Networks}}|{{.Label "foiled.decoy"}}|{{.Label "foiled.host"}}|{{.Label "foiled.job"}}|{{.Label "foiled.params"}}"#;
+        // Never inspect or contain containers on a remote daemon.
+        let env_host = std::env::var("DOCKER_HOST").ok();
+        check_local_daemon(env_host.as_deref(), &|a| {
+            exec_deadline(a, PREFLIGHT_DEADLINE)
+        })?;
+        let rows = self.docker(&[
+            "ps".into(),
+            "-a".into(),
+            "--no-trunc".into(),
+            "--filter".into(),
+            "label=foiled.decoy".into(),
+            "--format".into(),
+            format.into(),
+        ])?;
+        let guests = parse_inventory(&rows, &self.host_id, &self.cfg.network);
+        let now = crate::runtime::now_ms();
+        let mut stopped = self.stopped.lock().unwrap();
+        let mut observed_stops = BTreeMap::new();
+        for g in &guests {
+            if !g.running
+                && let Some(p) = &g.params
+                && p.hard_deadline <= now
+            {
+                let key = (g.decoy_id.clone(), p.generation);
+                let sent = stopped.get(&key).copied().unwrap_or(false);
+                observed_stops.insert(key, sent);
+            }
+        }
+        *stopped = observed_stops;
+        *self.running.lock().unwrap() = guests
+            .iter()
+            .filter(|g| g.running)
+            .map(|g| g.decoy_id.clone())
+            .collect();
+        Ok(guests)
+    }
+
+    fn freeze(&self, guest: &Guest) -> RtResult<()> {
+        self.docker(&["kill".into(), guest.instance.clone()])?;
+        Ok(())
+    }
+
+    fn deadline_stops(&self) -> Vec<DeadlineStop> {
+        self.stopped
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, sent)| !**sent)
+            .take(100)
+            .map(|((id, generation), _)| DeadlineStop {
+                decoy_id: id.clone(),
+                generation: *generation,
+            })
+            .collect()
+    }
+    fn acknowledge_deadline_stops(&self, stops: &[DeadlineStop]) {
+        let mut known = self.stopped.lock().unwrap();
+        for stop in stops {
+            if let Some(sent) = known.get_mut(&(stop.decoy_id.clone(), stop.generation)) {
+                *sent = true;
+            }
+        }
+    }
+
+    fn running_now(&self) -> RtResult<Vec<String>> {
+        Ok(self
+            .guests()?
+            .into_iter()
+            .filter(|g| g.running)
+            .map(|g| g.decoy_id)
+            .collect())
+    }
+
     fn running(&self) -> Vec<String> {
         self.running.lock().unwrap().clone()
     }
@@ -518,6 +650,7 @@ mod tests {
 
     fn spec(image: Option<&str>, artefact: Option<&str>) -> DecoySpec {
         DecoySpec {
+            job_id: "job-1".into(),
             decoy_id: "d1".into(),
             params: DecoyParams {
                 catalogue_id: "foiled/demo-app/1.0.0".into(),
@@ -566,6 +699,30 @@ mod tests {
         assert!(!joined.contains("--privileged"));
         assert!(!joined.contains("--network host"));
         assert_eq!(a.last().unwrap(), &image, "image comes last, by digest");
+    }
+
+    #[test]
+    fn reconstructs_just_this_hosts_running_and_legacy_generations() {
+        let spec = spec(Some("demo@sha256:123"), Some("sha256:123"));
+        let params = hex::encode(serde_json::to_vec(&spec.params).unwrap());
+        let rows = format!(
+            "cid-a|foiled-d1|running|lab|d1|host-a|job1|{params}\ncid-b|foiled-d2|running|lab|d2|host-b|job2|{params}\ncid-c|foiled-d3|running|lab|d3|||\ncid-d|foiled-d4|running|other|d4|||"
+        );
+        let guests = parse_inventory(&rows, "host-a", "lab");
+        assert_eq!(guests.len(), 2);
+        assert_eq!(guests[0].params.as_ref(), Some(&spec.params));
+        assert_eq!(guests[0].job_id.as_deref(), Some("job1"));
+        assert!(guests[1].params.is_none());
+        assert_eq!(guests[1].instance, "cid-c");
+    }
+
+    #[test]
+    fn pinned_module_uses_the_digest_in_its_allowlisted_reference() {
+        let digest = digest();
+        let image = format!("test/image@{digest}");
+        let artefact = format!("module:test/profile@{digest}");
+        let s = spec(Some(&image), Some(&artefact));
+        assert!(run_args(&DockerConfig::default(), &s, "net").is_ok());
     }
 
     #[test]

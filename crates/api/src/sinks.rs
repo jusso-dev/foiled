@@ -36,14 +36,15 @@ pub trait CachePurger: Send + Sync {
     fn purge(&self, paths: Vec<String>) -> PurgeFuture<'_>;
 }
 
-/// Purges nothing. The default when no purge token is configured; pages
-/// then leave caches when their max-age runs out.
+/// Keep invalidations pending while cache-purge credentials are unavailable.
 #[derive(Debug, Default)]
 pub struct NoCachePurger;
 
 impl CachePurger for NoCachePurger {
     fn purge(&self, _paths: Vec<String>) -> PurgeFuture<'_> {
-        Box::pin(std::future::ready(Ok(())))
+        Box::pin(std::future::ready(Err(
+            "cache purge is not configured".into()
+        )))
     }
 }
 

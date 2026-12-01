@@ -41,6 +41,7 @@ import { SOURCE_LABEL } from "./links";
 type Keys<T> = Record<keyof T, true>;
 
 const attempt: Keys<Attempt> = {
+  source: true,
   attempt_id: true,
   tenant_id: true,
   decoy_id: true,
@@ -95,6 +96,7 @@ const link: Keys<ConfidenceLink> = {
 };
 
 const ioc: Keys<Ioc> = {
+  event_refs: true,
   ioc_id: true,
   type: true,
   value: true,

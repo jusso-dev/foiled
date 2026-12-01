@@ -908,6 +908,82 @@ fn find<'a>(h: &'a BTreeMap<String, Vec<Value>>, ty: &str, pattern: &str) -> &'a
 
 const CALLBACK: &str = "q4x9.cb.example.invalid";
 
+#[tokio::test]
+async fn identity_upgrade_replays_retained_evidence_and_preserves_unreplayable_days() {
+    let h = harness_with([day_events(0), day_events(1)].concat()).await;
+    h.now.store(day_start(2), Ordering::SeqCst);
+    materialise(&h.state, "t1").await.unwrap();
+    let mut days = h.store.stix_days("t1", PUBLISHED).await.unwrap();
+    let fence = seed_lease(&h).await;
+    let old_ids = days[&day_start(1)].ids.clone();
+    assert!(!old_ids.is_empty());
+    for n in 0..2 {
+        let day = day_start(n);
+        let mut rec = days.remove(&day).unwrap();
+        rec.signature = if n == 0 {
+            rec.signature
+                .strip_suffix("#event-identity-v2")
+                .unwrap()
+                .into()
+        } else {
+            "99999:999#legacy".into()
+        };
+        h.store
+            .put_stix_day("t1", PUBLISHED, day, rec, fence)
+            .await
+            .unwrap();
+    }
+    h.store.stix_release("t1", PUBLISHED, "seed").await.unwrap();
+    h.now.store(day_start(12), Ordering::SeqCst);
+    let r = materialise(&h.state, "t1").await.unwrap();
+    assert_eq!(r.days_written, 1);
+    let days = h.store.stix_days("t1", PUBLISHED).await.unwrap();
+    assert!(
+        days[&day_start(0)]
+            .signature
+            .ends_with("#event-identity-v2")
+    );
+    let archived = &days[&day_start(1)];
+    assert!(archived.signature.contains("#archived-unreplayable"));
+    assert_eq!(archived.ids, old_ids);
+    assert_eq!(materialise(&h.state, "t1").await.unwrap().parts, 0);
+}
+
+#[tokio::test]
+async fn identity_upgrade_restarts_an_interrupted_legacy_build_at_part_zero() {
+    let mut h = harness_with(day_events(0)).await;
+    h.state.limits.max_window_events = 2;
+    let one = Budget {
+        parts: 1,
+        parts_per_day: 1,
+        ..DEFAULT_BUDGET
+    };
+    materialise_with(&h.state, "t1", one).await.unwrap();
+    let mut days = h.store.stix_days("t1", PUBLISHED).await.unwrap();
+    let mut rec = days.remove(&day_start(0)).unwrap();
+    // Give the interrupted day the next slot, ahead of its overlapping margin.
+    rec.served_ms = -1;
+    let p = rec.progress.as_mut().unwrap();
+    let first_cursor = p.cursor.clone().unwrap();
+    p.signature = p
+        .signature
+        .strip_suffix("#event-identity-v2")
+        .unwrap()
+        .into();
+    let fence = seed_lease(&h).await;
+    h.store
+        .put_stix_day("t1", PUBLISHED, day_start(0), rec, fence)
+        .await
+        .unwrap();
+    h.store.stix_release("t1", PUBLISHED, "seed").await.unwrap();
+    materialise_with(&h.state, "t1", one).await.unwrap();
+    let days = h.store.stix_days("t1", PUBLISHED).await.unwrap();
+    let p = days[&day_start(0)].progress.as_ref().unwrap();
+    assert_eq!(p.parts, 1);
+    assert_eq!(p.cursor.as_deref(), Some(first_cursor.as_str()));
+    assert!(p.signature.ends_with("#event-identity-v2"));
+}
+
 /// Three days that share indicators, built in every order in one run: the
 /// log is identical, every object has one version, and the shared
 /// indicator and sighting aggregate all three days.

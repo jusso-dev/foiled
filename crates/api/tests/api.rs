@@ -1,5 +1,8 @@
 //! Contract tests for the API router over the in-memory store.
 
+#[path = "common/pinned_demo.rs"]
+mod pinned_demo;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
@@ -77,6 +80,7 @@ fn harness() -> Harness {
         let c = clock.clone();
         Arc::new(move || c.load(Ordering::SeqCst))
     });
+    pinned_demo::install(&mut state);
     state.ids = Arc::new(move || format!("id{:04}", counter.fetch_add(1, Ordering::SeqCst)));
     Harness {
         store,
@@ -119,6 +123,24 @@ fn post(path: &str, tok: &str, body: Value) -> Request<Body> {
 
 fn create_demo() -> Value {
     json!({"catalogue_id": "foiled/demo-app/1.0.0", "label": "demo"})
+}
+
+#[tokio::test]
+async fn recipe_only_create_refuses_before_allocating_or_consuming_rate_budget() {
+    let mut h = harness();
+    h.state.catalogue = Arc::new(foiled_api::catalogue::Catalogue::bundled());
+    h.state.limits.creates_per_hour = 1;
+    let (s, b) = call(&h, post("/v0/decoys", "admin1", create_demo())).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(b["error"]["code"], "artefact_unavailable");
+    assert!(h.store.jobs().is_empty());
+    pinned_demo::install(&mut h.state);
+    assert_eq!(
+        call(&h, post("/v0/decoys", "admin1", create_demo()))
+            .await
+            .0,
+        StatusCode::CREATED
+    );
 }
 
 #[tokio::test]

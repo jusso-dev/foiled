@@ -5,10 +5,12 @@
 //! idempotency key already run, destructive jobs without a reason, and
 //! create or rebuild jobs whose artefact is not on the local allow-list.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 use std::path::PathBuf;
 
-use foiled_core::agent::{JobBody, JobKind, SignedJob, TrustedKeys, VerifyError};
+use foiled_core::agent::{JobBody, JobKind, JobResult, SignedJob, TrustedKeys, VerifyError};
 
 /// How far ahead of the host clock a job's `issued_at` may be.
 pub const MAX_ISSUE_SKEW_MS: i64 = 5 * 60 * 1000;
@@ -20,6 +22,7 @@ pub enum Rejection {
     Expired,
     FromTheFuture,
     Replay,
+    Journal(String),
     MissingReason,
     MissingArtefact,
     NotAllowListed(String),
@@ -34,6 +37,7 @@ impl std::fmt::Display for Rejection {
             }
             Rejection::Expired => write!(f, "job has expired"),
             Rejection::FromTheFuture => write!(f, "job issued too far in the future"),
+            Rejection::Journal(e) => write!(f, "job journal: {e}"),
             Rejection::Replay => write!(f, "idempotency key already used"),
             Rejection::MissingReason => write!(f, "destructive job without a reason"),
             Rejection::MissingArtefact => write!(f, "no pinned artefact in the job"),
@@ -44,28 +48,43 @@ impl std::fmt::Display for Rejection {
     }
 }
 
-/// Idempotency keys already run, kept until their job would have expired.
-/// Persisted so a restart cannot be used to replay a job.
+/// A numeric expiry is also the format written by earlier versions. Those
+/// entries prove admission only and must never be treated as a failed job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Entry {
+    Tombstone(i64),
+    Acknowledged {
+        expires_at: i64,
+        result: JobResult,
+    },
+
+    Pending {
+        job: Box<JobBody>,
+        result: Option<JobResult>,
+    },
+}
+
 pub struct ReplayStore {
     path: Option<PathBuf>,
-    seen: HashMap<String, i64>,
+    seen: HashMap<String, Entry>,
 }
 
 impl ReplayStore {
     pub fn in_memory() -> Self {
-        ReplayStore {
+        Self {
             path: None,
             seen: HashMap::new(),
         }
     }
 
-    pub fn open(path: PathBuf) -> std::io::Result<Self> {
-        let seen = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+    pub fn open(path: PathBuf) -> io::Result<Self> {
+        let seen = match std::fs::read(&path) {
+            Ok(data) => serde_json::from_slice(&data)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => HashMap::new(),
             Err(e) => return Err(e),
         };
-        Ok(ReplayStore {
+        Ok(Self {
             path: Some(path),
             seen,
         })
@@ -75,15 +94,85 @@ impl ReplayStore {
         self.seen.contains_key(key)
     }
 
-    fn insert(&mut self, key: &str, expires_at: i64, now: i64) -> std::io::Result<()> {
-        self.seen.retain(|_, exp| *exp > now);
-        self.seen.insert(key.to_string(), expires_at);
+    fn update(&mut self, key: &str, entry: Entry, now: i64) -> io::Result<()> {
+        let mut next = self.seen.clone();
+        next.retain(|_, e| match e {
+            Entry::Tombstone(exp)
+            | Entry::Acknowledged {
+                expires_at: exp, ..
+            } => *exp > now,
+            Entry::Pending { .. } => true,
+        });
+        next.insert(key.to_owned(), entry);
         if let Some(path) = &self.path {
             let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, serde_json::to_vec(&self.seen)?)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut f = options.open(&tmp)?;
+            f.write_all(&serde_json::to_vec(&next)?)?;
+            f.sync_all()?;
             std::fs::rename(tmp, path)?;
+            if let Some(dir) = path.parent() {
+                std::fs::File::open(dir)?.sync_all()?;
+            }
         }
+        self.seen = next;
         Ok(())
+    }
+
+    pub(crate) fn pending(&self) -> Vec<(JobBody, Option<JobResult>)> {
+        self.seen
+            .values()
+            .filter_map(|entry| match entry {
+                Entry::Pending { job, result } => Some((job.as_ref().clone(), result.clone())),
+                Entry::Tombstone(_) | Entry::Acknowledged { .. } => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        job: &JobBody,
+        result: Option<JobResult>,
+        now: i64,
+    ) -> io::Result<()> {
+        self.update(
+            &job.idempotency_key,
+            Entry::Pending {
+                job: Box::new(job.clone()),
+                result,
+            },
+            now,
+        )
+    }
+
+    pub(crate) fn saved_result(&self, job: &JobBody) -> Option<JobResult> {
+        let result = match self.seen.get(&job.idempotency_key)? {
+            Entry::Pending {
+                result: Some(r), ..
+            }
+            | Entry::Acknowledged { result: r, .. } => r,
+            _ => return None,
+        };
+        (result.job_id == job.job_id).then(|| result.clone())
+    }
+
+    pub(crate) fn acknowledged(
+        &mut self,
+        job: &JobBody,
+        result: &JobResult,
+        now: i64,
+    ) -> io::Result<()> {
+        self.update(
+            &job.idempotency_key,
+            Entry::Acknowledged {
+                expires_at: job.expires_at,
+                result: result.clone(),
+            },
+            now,
+        )
     }
 }
 
@@ -105,14 +194,14 @@ impl JobGate {
                 got: body.host_id,
             });
         }
+        if self.replays.contains(&body.idempotency_key) {
+            return Err(Rejection::Replay);
+        }
         if body.expires_at <= now {
             return Err(Rejection::Expired);
         }
         if body.issued_at > now + MAX_ISSUE_SKEW_MS {
             return Err(Rejection::FromTheFuture);
-        }
-        if self.replays.contains(&body.idempotency_key) {
-            return Err(Rejection::Replay);
         }
         if body.kind.needs_reason() && body.reason.is_none() {
             return Err(Rejection::MissingReason);
@@ -121,6 +210,9 @@ impl JobGate {
             body.kind,
             JobKind::DecoyCreate | JobKind::DecoyRotate | JobKind::DecoyReset
         ) {
+            if body.decoy.as_ref().is_some_and(|p| p.hard_deadline <= now) {
+                return Err(Rejection::Expired);
+            }
             let artefact = body
                 .decoy
                 .as_ref()
@@ -132,8 +224,8 @@ impl JobGate {
         }
         // A failed write here would let a restart replay the job; refuse rather.
         self.replays
-            .insert(&body.idempotency_key, body.expires_at, now)
-            .map_err(|_| Rejection::Replay)?;
+            .record(&body, None, now)
+            .map_err(|e| Rejection::Journal(e.to_string()))?;
         Ok(body)
     }
 }
@@ -261,6 +353,30 @@ mod tests {
             text: "done".into(),
         });
         assert!(g.admit(&signer().sign(&destroy), NOW).is_ok());
+    }
+
+    #[test]
+    fn expired_guest_cannot_be_started_by_a_still_valid_job() {
+        let mut job = create("k1", Some("emulator:redis/redis-7.0"));
+        job.decoy.as_mut().unwrap().hard_deadline = NOW;
+        assert_eq!(
+            gate().admit(&signer().sign(&job), NOW),
+            Err(Rejection::Expired)
+        );
+    }
+
+    #[test]
+    fn legacy_admission_remains_ambiguous_and_corrupt_journal_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replays.json");
+        let job = create("k1", Some("emulator:redis/redis-7.0"));
+        std::fs::write(&path, serde_json::json!({"k1":job.expires_at}).to_string()).unwrap();
+        let mut g = gate();
+        g.replays = ReplayStore::open(path.clone()).unwrap();
+        assert_eq!(g.admit(&signer().sign(&job), NOW), Err(Rejection::Replay));
+        assert!(g.replays.saved_result(&job).is_none());
+        std::fs::write(&path, b"truncated").unwrap();
+        assert!(ReplayStore::open(path).is_err());
     }
 
     #[test]

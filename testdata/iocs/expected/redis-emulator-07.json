@@ -25,6 +25,15 @@
   "event_ids": [
     "rds-09"
   ],
+  "event_refs": [
+    {
+      "event_id": "rds-09",
+      "source": {
+        "id": "host-1",
+        "kind": "host"
+      }
+    }
+  ],
   "extracted_from": [
     "application:data.command"
   ],

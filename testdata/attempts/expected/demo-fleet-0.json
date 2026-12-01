@@ -5,6 +5,10 @@
   "catalogue_id": "foiled/demo-app/1.0.0",
   "decoy_kind": "sandbox",
   "sensor_id": null,
+  "source": {
+    "kind": "host",
+    "id": "host-1"
+  },
   "src": "198.51.100.23",
   "first_seen": 1792285323000,
   "last_seen": 1792285323000,
