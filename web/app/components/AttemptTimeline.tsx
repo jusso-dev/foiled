@@ -2,13 +2,7 @@ import type { Confidence } from "../lib/confidence";
 import { CveRef } from "./CveRef";
 
 export type TimelineKind =
-  | "connect"
-  | "request"
-  | "hook"
-  | "exploit"
-  | "payload"
-  | "blocked"
-  | "reset";
+  "connect" | "request" | "hook" | "exploit" | "payload" | "blocked" | "reset";
 
 export interface TimelineEvent {
   id: string;

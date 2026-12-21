@@ -63,9 +63,7 @@ export function isPublicPath(pathname: string): boolean {
 }
 
 export type PublicDecision =
-  | { action: "serve" }
-  | { action: "redirect"; location: string }
-  | { action: "not-found" };
+  { action: "serve" } | { action: "redirect"; location: string } | { action: "not-found" };
 
 /**
  * What the public surface does with a request path and query. Public pages

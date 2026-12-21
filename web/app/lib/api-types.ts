@@ -260,14 +260,7 @@ export interface AttemptList {
 }
 
 export type Channel =
-  | "network"
-  | "application"
-  | "filesystem"
-  | "process"
-  | "quarantine"
-  | "hook"
-  | "dns"
-  | "egress";
+  "network" | "application" | "filesystem" | "process" | "quarantine" | "hook" | "dns" | "egress";
 
 export interface TimelineEntry {
   seq: number;
@@ -346,18 +339,10 @@ export interface LinkOverride {
 }
 
 export type LinkKind =
-  | "attempt_cve"
-  | "attempt_technique"
-  | "attempt_actor"
-  | "attempt_campaign"
-  | "attempt_ioc";
+  "attempt_cve" | "attempt_technique" | "attempt_actor" | "attempt_campaign" | "attempt_ioc";
 
 export type LinkWording =
-  | "we assess as"
-  | "confirmed"
-  | "possible association"
-  | "confirmed association"
-  | "possible";
+  "we assess as" | "confirmed" | "possible association" | "confirmed association" | "possible";
 
 export type Band = "low" | "medium" | "high";
 
@@ -405,13 +390,7 @@ export type IocType =
   | "behaviour_fingerprint";
 
 export type IocRole =
-  | "source"
-  | "request"
-  | "payload"
-  | "callback"
-  | "stage2"
-  | "post_exploit"
-  | "behaviour";
+  "source" | "request" | "payload" | "callback" | "stage2" | "post_exploit" | "behaviour";
 
 export interface Ioc {
   ioc_id: string;
@@ -714,20 +693,9 @@ export type ReviewKind =
  * listed first and can be decided again after a minute.
  */
 export type ReviewStatus =
-  | "open"
-  | "claimed"
-  | "snoozed"
-  | "approved"
-  | "rejected"
-  | "needs_attention";
+  "open" | "claimed" | "snoozed" | "approved" | "rejected" | "needs_attention";
 export type ReviewAction =
-  | "claim"
-  | "assign"
-  | "release"
-  | "approve"
-  | "reject"
-  | "snooze"
-  | "promote";
+  "claim" | "assign" | "release" | "approve" | "reject" | "snooze" | "promote";
 
 export interface WriteUpChecklist {
   tenant_data_removed: boolean;
