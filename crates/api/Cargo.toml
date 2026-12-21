@@ -34,7 +34,7 @@ worker = { workspace = true, features = ["d1", "queue", "tokio-postgres"] }
 [build-dependencies]
 foiled-yaml = { path = "../yaml" }
 serde_json.workspace = true
-walkdir = "2"
+walkdir = "3"
 
 [dev-dependencies]
 foiled-yaml = { path = "../yaml" }
