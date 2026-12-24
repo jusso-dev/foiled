@@ -196,9 +196,13 @@ pub trait Runtime: Send + Sync {
         Ok(())
     }
     /// Delete the oldest finished recordings until what is left fits in
-    /// `max_bytes`, passing over any that `in_use` names. Returns how many
-    /// bytes went.
-    fn prune_evidence(&self, _max_bytes: u64, _in_use: &dyn Fn(&Path) -> bool) -> RtResult<u64> {
+    /// `max_bytes`. `remove` deletes one, or returns false if it is in use.
+    /// Returns how many bytes went.
+    fn prune_evidence(
+        &self,
+        _max_bytes: u64,
+        _remove: &dyn Fn(&Path) -> std::io::Result<bool>,
+    ) -> RtResult<u64> {
         Ok(0)
     }
 

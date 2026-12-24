@@ -1032,7 +1032,11 @@ impl Runtime for FirecrackerRuntime {
 
     /// Forensic drives are not touched: they are rare and wanted, and a
     /// snapshot already refuses to start when the disk is low.
-    fn prune_evidence(&self, max_bytes: u64, in_use: &dyn Fn(&Path) -> bool) -> RtResult<u64> {
+    fn prune_evidence(
+        &self,
+        max_bytes: u64,
+        remove: &dyn Fn(&Path) -> std::io::Result<bool>,
+    ) -> RtResult<u64> {
         let rings = self.finished_rings()?;
         let mut total: u64 = rings.iter().map(|(_, f)| f.size).sum();
         let mut gone = 0;
@@ -1040,10 +1044,9 @@ impl Runtime for FirecrackerRuntime {
             if total <= max_bytes {
                 break;
             }
-            if in_use(&f.path) {
+            if !remove(&f.path).map_err(|e| err("prune", e))? {
                 continue;
             }
-            fs::remove_file(&f.path).map_err(|e| err("prune", e))?;
             self.tidy_captures(&id);
             total -= f.size;
             gone += f.size;
@@ -1090,6 +1093,10 @@ mod tests {
     use foiled_core::catalogue::{DecoyKind, ListenPort};
     use foiled_vmctl::state::slot_host;
     use std::net::TcpListener;
+
+    fn delete(path: &Path) -> std::io::Result<bool> {
+        fs::remove_file(path).map(|()| true)
+    }
 
     const DECOY: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
     const TWIN: &str = "0a1b2c3dffffffffffffffffffffffff";
@@ -1528,7 +1535,7 @@ mod tests {
         let again = h.rt.evidence().unwrap();
         assert_eq!(again, ready, "the same file under the same name");
         h.rt.evidence_shipped(&ready[0]).unwrap();
-        assert_eq!(h.rt.prune_evidence(0, &|_| false).unwrap(), 0);
+        assert_eq!(h.rt.prune_evidence(0, &delete).unwrap(), 0);
         assert!(reused.exists() && open.exists(), "what is written to stays");
     }
 
@@ -1540,7 +1547,7 @@ mod tests {
         let full = ring_file(&h, "00", RING_FILE_FULL + 1, 60);
         let open = ring_file(&h, "01", 500, 3600);
         assert!(h.rt.evidence().unwrap().is_empty());
-        assert_eq!(h.rt.prune_evidence(0, &|_| false).unwrap(), 0);
+        assert_eq!(h.rt.prune_evidence(0, &delete).unwrap(), 0);
         assert!(full.exists() && open.exists());
     }
 
@@ -1601,9 +1608,13 @@ mod tests {
         h.rt.stop(DECOY).unwrap();
         settle(&h);
         let busy = h.rt.evidence().unwrap()[0].path.clone();
-        assert_eq!(h.rt.prune_evidence(0, &|p| p == busy).unwrap(), 0);
+        assert_eq!(
+            h.rt.prune_evidence(0, &|p| if p == busy { Ok(false) } else { delete(p) })
+                .unwrap(),
+            0
+        );
         assert!(busy.exists());
-        assert_eq!(h.rt.prune_evidence(0, &|_| false).unwrap(), 500);
+        assert_eq!(h.rt.prune_evidence(0, &delete).unwrap(), 500);
     }
 
     #[test]
@@ -1658,10 +1669,10 @@ mod tests {
         h.up(1);
         h.rt.capture_flush(DECOY).unwrap();
         settle(&h);
-        assert_eq!(h.rt.prune_evidence(500, &|_| false).unwrap(), 0);
-        assert_eq!(h.rt.prune_evidence(499, &|_| false).unwrap(), 500);
+        assert_eq!(h.rt.prune_evidence(500, &delete).unwrap(), 0);
+        assert_eq!(h.rt.prune_evidence(499, &delete).unwrap(), 500);
         assert_eq!(
-            h.rt.prune_evidence(0, &|_| false).unwrap(),
+            h.rt.prune_evidence(0, &delete).unwrap(),
             0,
             "the open ring stays"
         );
@@ -1669,7 +1680,7 @@ mod tests {
         h.rt.stop(DECOY).unwrap();
         h.rt.snapshot(DECOY, SnapshotKind::Forensic).unwrap();
         settle(&h);
-        h.rt.prune_evidence(0, &|_| false).unwrap();
+        h.rt.prune_evidence(0, &delete).unwrap();
         // The drive is neither pruned nor offered for upload.
         assert!(h.rt.evidence().unwrap().is_empty());
         let g1 = h

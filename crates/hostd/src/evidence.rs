@@ -159,8 +159,16 @@ impl InUse {
     fn set(&self, path: Option<PathBuf>) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = path;
     }
-    pub fn is(&self, path: &Path) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(path)
+
+    /// Delete `path` unless the shipper is working on it, and say whether it
+    /// went. One step under one lock: the shipper names a file before it looks
+    /// at it, so it either finds the file gone or keeps it to the end.
+    pub fn remove_if_free(&self, path: &Path) -> std::io::Result<bool> {
+        let current = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_deref() == Some(path) {
+            return Ok(false);
+        }
+        std::fs::remove_file(path).map(|()| true)
     }
 }
 
@@ -321,8 +329,10 @@ pub async fn prune(runtime: Arc<dyn Runtime>, cfg: EvidenceConfig, in_use: InUse
     loop {
         tick.tick().await;
         let (rt, max, busy) = (runtime.clone(), cfg.max_bytes, in_use.clone());
-        let gone =
-            tokio::task::spawn_blocking(move || rt.prune_evidence(max, &|p| busy.is(p))).await;
+        let gone = tokio::task::spawn_blocking(move || {
+            rt.prune_evidence(max, &|p| busy.remove_if_free(p))
+        })
+        .await;
         match gone {
             Ok(Ok(0)) => {}
             Ok(Ok(n)) => eprintln!(
@@ -338,4 +348,45 @@ fn every(cfg: &EvidenceConfig) -> tokio::time::Interval {
     let mut tick = tokio::time::interval(Duration::from_secs(cfg.interval_secs.max(1)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pruning_never_takes_a_file_the_shipper_has_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ring-a.pcap00");
+        let in_use = InUse::default();
+        std::fs::write(&path, "packets").unwrap();
+        in_use.set(Some(path.clone()));
+        assert!(!in_use.remove_if_free(&path).unwrap());
+        in_use.set(None);
+        assert!(in_use.remove_if_free(&path).unwrap() && !path.exists());
+
+        // Both at once: whatever the shipper finds after naming a file must
+        // still be there when it reads it.
+        let (pruner, target) = (in_use.clone(), path.clone());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = stop.clone();
+        let pruning = std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                if pruner.remove_if_free(&target).unwrap_or(false) {
+                    std::fs::write(&target, "packets").unwrap();
+                }
+            }
+        });
+        std::fs::write(&path, "packets").unwrap();
+        for _ in 0..2000 {
+            in_use.set(Some(path.clone()));
+            if path.exists() {
+                std::thread::yield_now();
+                std::fs::File::open(&path).expect("claimed, so still there");
+            }
+            in_use.set(None);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        pruning.join().unwrap();
+    }
 }
