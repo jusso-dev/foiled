@@ -1,0 +1,37 @@
+# Checks that the isolation ruleset is still loaded and intact (ADR 0003,
+# requirement 7). A running decoy is only contained while it is. If the check
+# fails, this turns IP forwarding off and stops every decoy.
+#
+# foiled-watchdog.timer runs it every 10 seconds. A failed run stays visible in
+# `systemctl --failed` until the next good one.
+
+[Unit]
+Description=Foiled isolation ruleset check
+Documentation=https://github.com/jusso-dev/foiled/blob/main/docs/deploy/vps.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/foiled/foiled-vmctl watch
+TimeoutStartSec=60s
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# One line per run would drown the journal. Failures still log.
+LogLevelMax=notice

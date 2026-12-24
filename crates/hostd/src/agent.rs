@@ -273,7 +273,10 @@ fn recover_interrupted(rt: &dyn Runtime, job: &JobBody) -> crate::runtime::RtRes
     let observed = guests.iter().find(|g| g.decoy_id == job.decoy_id);
     let state = match (job.kind, observed) {
         (JobKind::DecoyCreate | JobKind::DecoyRotate | JobKind::DecoyReset, Some(g))
-            if g.running && g.job_id.as_ref() == Some(&job.job_id) && g.params == job.decoy =>
+            if g.running
+                && g.ready
+                && g.job_id.as_ref() == Some(&job.job_id)
+                && g.params == job.decoy =>
         {
             Some(DecoyState::Healthy)
         }

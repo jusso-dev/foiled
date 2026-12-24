@@ -453,6 +453,8 @@ fn parse_inventory(rows: &str, host_id: &str, network: &str) -> Vec<Guest> {
             decoy_id: decoy.into(),
             instance: cid.into(),
             running: matches!(state, "running" | "paused" | "restarting"),
+            // Docker publishes ports as it starts a container.
+            ready: state == "running",
             job_id: (!job.is_empty()).then(|| job.into()),
             params,
         });

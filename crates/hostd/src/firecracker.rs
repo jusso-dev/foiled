@@ -14,7 +14,7 @@
 //! Every decision that matters for containment is made again, as root, by
 //! `foiled-vmctl` from root-owned policy.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -47,24 +47,16 @@ pub struct FirecrackerConfig {
     /// Boot plus first health check. A decoy that takes longer has failed.
     #[serde(default = "default_start_timeout")]
     pub start_timeout_secs: u64,
-    /// Record each decoy's packets. A decoy that cannot be recorded is not
-    /// published.
-    #[serde(default = "default_true")]
-    pub packet_capture: bool,
 }
 
 fn default_start_timeout() -> u64 {
     120
-}
-fn default_true() -> bool {
-    true
 }
 
 impl Default for FirecrackerConfig {
     fn default() -> Self {
         FirecrackerConfig {
             start_timeout_secs: default_start_timeout(),
-            packet_capture: true,
         }
     }
 }
@@ -81,9 +73,14 @@ pub trait Units: Send + Sync {
     fn start(&self, unit: &str) -> Result<(), String>;
     /// Returns once the unit has stopped. Stopping a stopped unit succeeds.
     fn stop(&self, unit: &str) -> Result<(), String>;
-    /// The id of the unit's current run, or `None` when it is not running.
-    /// A new run always has a new id.
-    fn invocation(&self, unit: &str) -> Result<Option<String>, String>;
+    /// For each unit, the id of its current run, or `None` when it is not
+    /// running. A new run always has a new id.
+    fn invocations(&self, units: &[String]) -> Result<Vec<Option<String>>, String>;
+
+    fn invocation(&self, unit: &str) -> Result<Option<String>, String> {
+        let mut runs = self.invocations(&[unit.to_string()])?;
+        runs.pop().ok_or_else(|| "systemd reported nothing".into())
+    }
 }
 
 pub struct Systemctl {
@@ -101,21 +98,33 @@ impl Systemctl {
     }
 }
 
-/// `Key=value` lines from `systemctl show`. A unit on its way up or down
-/// still counts as running: its VM may be alive.
-fn parse_show(out: &str) -> Result<Option<String>, String> {
-    let get = |k: &str| {
-        out.lines()
-            .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
-    };
-    match get("ActiveState") {
-        Some("inactive" | "failed") => Ok(None),
-        Some(_) => match get("InvocationID") {
-            Some(id) if !id.is_empty() => Ok(Some(id.to_string())),
-            _ => Err("systemd reports a running unit without an invocation id".into()),
-        },
-        None => Err("systemd did not report the unit's state".into()),
+/// `Key=value` lines from `systemctl show`, one block per unit in the order
+/// asked for. A unit on its way up or down still counts as running: its VM
+/// may be alive.
+fn parse_show(out: &str, units: &[String]) -> Result<Vec<Option<String>>, String> {
+    let blocks: Vec<&str> = out.split("\n\n").filter(|b| !b.trim().is_empty()).collect();
+    if blocks.len() != units.len() {
+        return Err("systemd did not report every unit".into());
     }
+    let one = |(block, unit): (&&str, &String)| {
+        let get = |k: &str| {
+            block
+                .lines()
+                .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+        };
+        if get("Id") != Some(unit.as_str()) {
+            return Err(format!("systemd did not report {unit}"));
+        }
+        match get("ActiveState") {
+            Some("inactive" | "failed") => Ok(None),
+            Some(_) => match get("InvocationID") {
+                Some(id) if !id.is_empty() => Ok(Some(id.to_string())),
+                _ => Err(format!("{unit} runs without an invocation id")),
+            },
+            None => Err(format!("systemd did not report the state of {unit}")),
+        }
+    };
+    blocks.iter().zip(units).map(one).collect()
 }
 
 impl Units for Systemctl {
@@ -125,8 +134,13 @@ impl Units for Systemctl {
     fn stop(&self, unit: &str) -> Result<(), String> {
         self.call(&["stop", unit]).map(|_| ())
     }
-    fn invocation(&self, unit: &str) -> Result<Option<String>, String> {
-        parse_show(&self.call(&["show", "--property=ActiveState,InvocationID", unit])?)
+    fn invocations(&self, units: &[String]) -> Result<Vec<Option<String>>, String> {
+        if units.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args = vec!["show", "--property=Id,ActiveState,InvocationID"];
+        args.extend(units.iter().map(String::as_str));
+        parse_show(&self.call(&args)?, units)
     }
 }
 
@@ -169,12 +183,16 @@ pub struct FirecrackerRuntime {
     cfg: FirecrackerConfig,
     host_id: String,
     layout: Layout,
-    forensics: PathBuf,
+    /// The capture volume: packet rings and forensic drives.
+    captures: PathBuf,
     units: Box<dyn Units>,
     running: Mutex<Vec<String>>,
     deadlines: DeadlineLog,
     /// One lock per decoy: a slow start must not delay another's freeze.
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Drives whose snapshot failed. They are the only copy, so destroying
+    /// the decoy leaves them where they are.
+    unsaved: Mutex<HashSet<PathBuf>>,
 }
 
 fn err(what: &str, e: impl std::fmt::Display) -> RuntimeError {
@@ -238,11 +256,12 @@ impl FirecrackerRuntime {
             cfg,
             host_id,
             layout,
-            forensics: state_dir.join("capture/forensics"),
+            captures: state_dir.join("capture"),
             units,
             running: Mutex::default(),
             deadlines: DeadlineLog::default(),
             locks: Mutex::default(),
+            unsaved: Mutex::default(),
         }
     }
 
@@ -364,6 +383,105 @@ impl FirecrackerRuntime {
         }
     }
 
+    /// systemd calls capture started before `tcpdump` has opened its file, so
+    /// wait for proof: the health check's own packets, on disk.
+    fn wait_recording(&self, id: &str) -> RtResult<()> {
+        /// A pcap file with a header and no packets.
+        const EMPTY: u64 = 24;
+        let dir = self.captures.join(id);
+        for _ in 0..50 {
+            let Some(run) = self
+                .units
+                .invocation(&capture(id))
+                .map_err(|e| err("systemd", e))?
+            else {
+                return Err(RuntimeError::new("packet capture ended as it started"));
+            };
+            let mine = format!("ring-{run}.");
+            let recording = fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|f| f.file_name().to_string_lossy().starts_with(&mine))
+                .any(|f| f.metadata().is_ok_and(|m| m.len() > EMPTY));
+            if recording {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(RuntimeError::new("packet capture is not recording"))
+    }
+
+    /// A published decoy whose recording has ended for good is only a
+    /// liability. Stop it; the control plane sees it gone and rotates it.
+    fn stop_unrecorded(&self, id: &str) -> RtResult<()> {
+        let lock = self.lock_for(id);
+        // Held during a start, stop or flush, when capture is off on purpose.
+        let Ok(_held) = lock.try_lock() else {
+            return Ok(());
+        };
+        let runs = self
+            .units
+            .invocations(&[publish(id), capture(id)])
+            .map_err(|e| err("systemd", e))?;
+        if let [Some(_), None] = runs[..] {
+            eprintln!("foiled-hostd: stopping {id}: packet capture has ended");
+            self.halt(id)?;
+        }
+        Ok(())
+    }
+
+    /// Copy a stopped guest's drive to the capture volume, read-only, with a
+    /// manifest. Does nothing when that has already been done.
+    fn save_drive(&self, r: &Record, from: &Path) -> RtResult<()> {
+        let generation = r.params.generation;
+        let to = self
+            .captures
+            .join("forensics")
+            .join(&r.decoy_id)
+            .join(format!("g{generation}"));
+        if to.join("manifest.json").exists() {
+            return Ok(());
+        }
+        let used = fs::metadata(from)
+            .map_err(|e| err("writable drive", e))?
+            .blocks()
+            * 512;
+        // A partial copy from an interrupted attempt has no manifest.
+        let _ = fs::remove_dir_all(&to);
+        fs::create_dir_all(&to).map_err(|e| err("snapshot", e))?;
+        let free = fs4::available_space(&to).map_err(|e| err("snapshot", e))?;
+        if free < used + DISK_FLOOR {
+            return Err(RuntimeError::new("disk is low"));
+        }
+        let (sha256, size) =
+            copy_sparse(from, &to.join(WRITABLE)).map_err(|e| err("snapshot", e))?;
+        let manifest = SnapshotManifest {
+            decoy_id: r.decoy_id.clone(),
+            generation,
+            catalogue_id: r.params.catalogue_id.clone(),
+            artefact: r.params.artefact.clone(),
+            kind: "forensic".into(),
+            file: WRITABLE.into(),
+            sha256,
+            size,
+            taken_at: now_ms(),
+        };
+        let text = serde_json::to_vec_pretty(&manifest).map_err(|e| err("snapshot", e))?;
+        let read_only = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                .map_err(|e| err("snapshot", e))
+        };
+        // The manifest appears last and whole: it is what says the copy is
+        // complete.
+        let tmp = to.join("manifest.tmp");
+        write_new(&tmp, &text).map_err(|e| err("snapshot", e))?;
+        read_only(&to.join(WRITABLE), 0o440)?;
+        read_only(&tmp, 0o440)?;
+        fs::rename(&tmp, to.join("manifest.json")).map_err(|e| err("snapshot", e))?;
+        read_only(&to, 0o550)
+    }
+
     /// Writable drives of this decoy's stopped generations.
     fn evidence(&self, id: &str) -> Vec<PathBuf> {
         let base = self.layout.jail_base.join("evidence");
@@ -479,9 +597,7 @@ impl Runtime for FirecrackerRuntime {
         let run = self.invocation(id)?.ok_or_else(|| {
             RuntimeError::new("no running VM; a stopped guest is never restarted")
         })?;
-        if self.cfg.packet_capture
-            && let Err(e) = self.units.start(&capture(id))
-        {
+        if let Err(e) = self.units.start(&capture(id)) {
             // Capture needs the VM, so a VM that has just died fails this
             // step first. Report the cause, not the symptom.
             return Err(if self.invocation(id)?.as_deref() == Some(run.as_str()) {
@@ -491,6 +607,7 @@ impl Runtime for FirecrackerRuntime {
             });
         }
         self.wait_healthy(id, &run, &record)?;
+        self.wait_recording(id)?;
         self.units
             .start(&publish(id))
             .map_err(|e| self.unit_error(id, "publish", e))?;
@@ -516,9 +633,18 @@ impl Runtime for FirecrackerRuntime {
         let id = self.id(decoy_id)?;
         let lock = self.lock_for(id);
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
         for dir in self.evidence(id) {
+            let drive = dir.join(WRITABLE);
+            if unsaved.contains(&drive) {
+                eprintln!(
+                    "foiled-hostd: {} is the only copy and stays",
+                    drive.display()
+                );
+                continue;
+            }
             // The directory entry is root's; `foiled-vmctl` sweeps empty ones.
-            match fs::remove_file(dir.join(WRITABLE)) {
+            match fs::remove_file(drive) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(err("wipe writable drive", e));
                 }
@@ -534,7 +660,7 @@ impl Runtime for FirecrackerRuntime {
     }
 
     /// Keep the stopped guest's writable drive, which holds every change
-    /// made to the image. Guest memory is not captured (ADR 0002).
+    /// made to the image. Guest memory is not captured (ADR 0012).
     fn snapshot(&self, decoy_id: &str, _kind: SnapshotKind) -> RtResult<String> {
         let id = self.id(decoy_id)?;
         let lock = self.lock_for(id);
@@ -547,48 +673,21 @@ impl Runtime for FirecrackerRuntime {
                 "a snapshot needs a stopped guest: stop or mark the decoy compromised first",
             ));
         }
-        let generation = r.params.generation;
-        let name = format!("{id}-g{generation}");
-        let to = self.forensics.join(decoy_id).join(format!("g{generation}"));
-        if to.join("manifest.json").exists() {
-            return Ok(name);
+        let from = self.layout.evidence(id, r.params.generation).join(WRITABLE);
+        let saved = self.save_drive(&r, &from);
+        let mut unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
+        match saved {
+            Ok(()) => {
+                unsaved.remove(&from);
+                Ok(format!("{id}-g{}", r.params.generation))
+            }
+            Err(e) if from.exists() => {
+                let e = RuntimeError::new(format!("{e}; the drive stays at {}", from.display()));
+                unsaved.insert(from);
+                Err(e)
+            }
+            Err(e) => Err(e),
         }
-        let from = self.layout.evidence(id, generation).join(WRITABLE);
-        let used = fs::metadata(&from)
-            .map_err(|e| err("writable drive", e))?
-            .blocks()
-            * 512;
-        // A partial copy from an interrupted attempt has no manifest.
-        let _ = fs::remove_dir_all(&to);
-        fs::create_dir_all(&to).map_err(|e| err("snapshot", e))?;
-        let free = fs4::available_space(&to).map_err(|e| err("snapshot", e))?;
-        if free < used + DISK_FLOOR {
-            return Err(RuntimeError::new("snapshot skipped: disk is low"));
-        }
-        let (sha256, size) =
-            copy_sparse(&from, &to.join(WRITABLE)).map_err(|e| err("snapshot", e))?;
-        let manifest = SnapshotManifest {
-            decoy_id: decoy_id.into(),
-            generation,
-            catalogue_id: r.params.catalogue_id,
-            artefact: r.params.artefact,
-            kind: "forensic".into(),
-            file: WRITABLE.into(),
-            sha256,
-            size,
-            taken_at: now_ms(),
-        };
-        let text = serde_json::to_vec_pretty(&manifest).map_err(|e| err("snapshot", e))?;
-        write_new(&to.join("manifest.json"), &text).map_err(|e| err("snapshot", e))?;
-        for (path, mode) in [
-            (to.join(WRITABLE), 0o440),
-            (to.join("manifest.json"), 0o440),
-            (to, 0o550),
-        ] {
-            fs::set_permissions(path, fs::Permissions::from_mode(mode))
-                .map_err(|e| err("snapshot", e))?;
-        }
-        Ok(name)
     }
 
     /// Close the packet ring so far and start a new one. The console log is
@@ -597,7 +696,7 @@ impl Runtime for FirecrackerRuntime {
         let id = self.id(decoy_id)?;
         let lock = self.lock_for(id);
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.cfg.packet_capture || self.invocation(id)?.is_none() {
+        if self.invocation(id)?.is_none() {
             return Ok(());
         }
         self.units
@@ -612,16 +711,37 @@ impl Runtime for FirecrackerRuntime {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(err("decoy directory", e)),
         };
-        let mut guests = Vec::new();
+        let mut ids = Vec::new();
         for entry in entries {
             let name = entry.map_err(|e| err("decoy directory", e))?.file_name();
-            let Some(id) = name.to_str().filter(|n| is_short_id(n)) else {
+            ids.extend(name.to_str().filter(|n| is_short_id(n)).map(String::from));
+        }
+        // A rotation can replace a guest between these reads. Only a record
+        // that is the same before and after belongs to the run in between;
+        // otherwise one generation's deadline would be held against the next.
+        let before: Vec<_> = ids
+            .iter()
+            .map(|id| self.record(id).ok().flatten())
+            .collect();
+        let units: Vec<String> = ids
+            .iter()
+            .flat_map(|id| [jailer(id), publish(id), capture(id)])
+            .collect();
+        let runs = self
+            .units
+            .invocations(&units)
+            .map_err(|e| err("systemd", e))?;
+        let mut guests = Vec::new();
+        for ((id, record), runs) in ids.iter().zip(before).zip(runs.chunks(3)) {
+            let [run, published, recorded] = runs else {
                 continue;
             };
-            // Without a record there is no deadline to hold the guest to.
-            // `params: None` makes the supervisor freeze it if it runs.
-            let record = self.record(id).ok().flatten();
-            let run = self.invocation(id)?;
+            if self.record(id).ok().flatten() != record {
+                continue;
+            }
+            if published.is_some() && recorded.is_none() {
+                self.stop_unrecorded(id)?;
+            }
             guests.push(match record {
                 Some(r) if r.host_id == self.host_id => Guest {
                     instance: run
@@ -629,13 +749,17 @@ impl Runtime for FirecrackerRuntime {
                         .unwrap_or_else(|| format!("{id}-g{}", r.params.generation)),
                     decoy_id: r.decoy_id,
                     running: run.is_some(),
+                    ready: published.is_some(),
                     job_id: Some(r.job_id),
                     params: Some(r.params),
                 },
+                // Without a record there is no deadline to hold the guest to.
+                // `params: None` makes the supervisor freeze it if it runs.
                 _ => Guest {
-                    decoy_id: id.into(),
+                    decoy_id: id.clone(),
                     instance: run.clone().unwrap_or_default(),
                     running: run.is_some(),
+                    ready: false,
                     job_id: None,
                     params: None,
                 },
@@ -708,11 +832,14 @@ mod tests {
     /// state file `foiled-vmctl` would; stopping one leaves the drive.
     struct FakeUnits {
         layout: Layout,
-        active: Mutex<HashMap<String, String>>,
+        active: Arc<Mutex<HashMap<String, String>>>,
         log: Arc<Mutex<Vec<String>>>,
         fail: Arc<Mutex<Option<String>>>,
         guest: std::net::Ipv4Addr,
         runs: Mutex<u32>,
+        captures: PathBuf,
+        /// What a started `tcpdump` has written so far.
+        recorded: Arc<Mutex<usize>>,
     }
 
     impl FakeUnits {
@@ -738,6 +865,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(unit.into(), format!("run-{runs}"));
+            if unit.starts_with("foiled-capture@") {
+                let dir = self.captures.join(unit_id(unit));
+                fs::create_dir_all(&dir).unwrap();
+                let bytes = vec![0; *self.recorded.lock().unwrap()];
+                fs::write(dir.join(format!("ring-run-{runs}.pcap00")), bytes).unwrap();
+            }
             if unit.starts_with("foiled-jailer@") {
                 let id = unit_id(unit);
                 let spec: VmSpec =
@@ -753,6 +886,7 @@ mod tests {
                     gateway_v4: slot_host(0, 1),
                     frontend_v4: "203.0.113.20".parse().unwrap(),
                     ports: spec.ports,
+                    unpublished: false,
                 };
                 fs::write(self.layout.state(id), serde_json::to_vec(&vm).unwrap()).unwrap();
             }
@@ -774,8 +908,9 @@ mod tests {
             }
             Ok(())
         }
-        fn invocation(&self, unit: &str) -> Result<Option<String>, String> {
-            Ok(self.active.lock().unwrap().get(unit).cloned())
+        fn invocations(&self, units: &[String]) -> Result<Vec<Option<String>>, String> {
+            let active = self.active.lock().unwrap();
+            Ok(units.iter().map(|u| active.get(u).cloned()).collect())
         }
     }
 
@@ -785,6 +920,8 @@ mod tests {
         layout: Layout,
         log: Arc<Mutex<Vec<String>>>,
         fail: Arc<Mutex<Option<String>>>,
+        active: Arc<Mutex<HashMap<String, String>>>,
+        recorded: Arc<Mutex<usize>>,
         app: TcpListener,
     }
 
@@ -794,17 +931,20 @@ mod tests {
         fs::create_dir_all(&layout.run).unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
         let fail = Arc::new(Mutex::new(None));
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        let recorded = Arc::new(Mutex::new(500));
         let units = FakeUnits {
             layout: layout.clone(),
-            active: Mutex::default(),
+            active: active.clone(),
             log: log.clone(),
             fail: fail.clone(),
             guest: std::net::Ipv4Addr::LOCALHOST,
             runs: Mutex::new(0),
+            captures: dir.path().join("capture"),
+            recorded: recorded.clone(),
         };
         let cfg = FirecrackerConfig {
             start_timeout_secs: 1,
-            packet_capture: true,
         };
         let rt = FirecrackerRuntime::with(
             cfg,
@@ -818,6 +958,8 @@ mod tests {
             layout,
             log,
             fail,
+            active,
+            recorded,
             app: TcpListener::bind("127.0.0.1:0").unwrap(),
             dir,
         }
@@ -873,8 +1015,18 @@ mod tests {
         assert_eq!(h.rt.running(), [DECOY]);
         let g = &h.rt.guests().unwrap()[0];
         assert_eq!((g.running, g.job_id.as_deref()), (true, Some("job-1")));
+        assert!(g.ready);
         assert_eq!(g.instance, meta.pid_or_cid);
         assert_eq!(g.params.as_ref().unwrap().generation, 1);
+    }
+
+    #[test]
+    fn a_booted_guest_that_was_never_published_is_not_ready() {
+        // What an agent finds after it died between create and start.
+        let h = host();
+        h.rt.create(&h.spec(DECOY, 1)).unwrap();
+        let g = h.rt.guests().unwrap().remove(0);
+        assert!(g.running && !g.ready);
     }
 
     #[test]
@@ -920,6 +1072,44 @@ mod tests {
     }
 
     #[test]
+    fn a_decoy_whose_packets_are_not_recorded_is_not_published() {
+        // tcpdump runs but has written only its file header.
+        let h = host();
+        *h.recorded.lock().unwrap() = 24;
+        h.rt.create(&h.spec(DECOY, 1)).unwrap();
+        let e = h.rt.start(DECOY).unwrap_err();
+        assert!(e.message.contains("not recording"), "{e}");
+        assert!(!h.calls().iter().any(|c| c.contains("publish")));
+
+        // tcpdump dies later: the decoy goes with it.
+        let h = host();
+        h.up(1);
+        h.rt.guests().unwrap();
+        assert!(h.rt.guests().unwrap()[0].running);
+        let unit = capture("0a1b2c3d");
+        h.active.lock().unwrap().remove(&unit);
+        h.rt.guests().unwrap();
+        assert!(!h.rt.guests().unwrap()[0].running);
+        assert!(h.active.lock().unwrap().is_empty(), "nothing left running");
+    }
+
+    #[test]
+    fn a_drive_that_could_not_be_saved_survives_destroy() {
+        let h = host();
+        h.up(1);
+        h.rt.stop(DECOY).unwrap();
+        // A file where the snapshot directory should go.
+        let blocked = h.dir.path().join("capture/forensics");
+        fs::write(&blocked, "").unwrap();
+        let e = h.rt.snapshot(DECOY, SnapshotKind::Forensic).unwrap_err();
+        assert!(e.message.contains("the drive stays at"), "{e}");
+        h.rt.destroy(DECOY).unwrap();
+        let drive = h.layout.evidence("0a1b2c3d", 1).join(WRITABLE);
+        assert!(drive.exists());
+        assert!(h.rt.guests().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_failed_stop_is_not_reported_as_contained() {
         let h = host();
         h.up(1);
@@ -957,6 +1147,15 @@ mod tests {
         h.rt.stop(DECOY).unwrap();
         let original = h.layout.evidence("0a1b2c3d", 1).join(WRITABLE);
         let bytes = fs::read(&original).unwrap();
+        // A manifest cut short by a crash does not count as a snapshot.
+        let to = h
+            .dir
+            .path()
+            .join("capture/forensics")
+            .join(DECOY)
+            .join("g1");
+        fs::create_dir_all(&to).unwrap();
+        fs::write(to.join("manifest.tmp"), "").unwrap();
         for _ in 0..2 {
             let name = h.rt.snapshot(DECOY, SnapshotKind::Forensic).unwrap();
             assert_eq!(name, "0a1b2c3d-g1");
@@ -1049,13 +1248,26 @@ mod tests {
 
     #[test]
     fn systemd_states_that_may_hide_a_live_vm_count_as_running() {
-        let show = |s: &str, i: &str| parse_show(&format!("ActiveState={s}\nInvocationID={i}\n"));
-        assert_eq!(show("inactive", "x"), Ok(None));
-        assert_eq!(show("failed", "x"), Ok(None));
+        let units = |n: usize| (0..n).map(|i| format!("u{i}")).collect::<Vec<_>>();
+        let block = |i: usize, s: &str, run: &str| {
+            format!("Id=u{i}\nActiveState={s}\nInvocationID={run}\n")
+        };
+        let one = |s: &str, run: &str| parse_show(&block(0, s, run), &units(1));
+        assert_eq!(one("inactive", "x"), Ok(vec![None]));
+        assert_eq!(one("failed", "x"), Ok(vec![None]));
         for s in ["active", "activating", "deactivating", "reloading"] {
-            assert_eq!(show(s, "abc"), Ok(Some("abc".into())), "{s}");
+            assert_eq!(one(s, "abc"), Ok(vec![Some("abc".into())]), "{s}");
         }
-        assert!(show("active", "").is_err());
-        assert!(parse_show("").is_err());
+        assert!(one("active", "").is_err());
+        assert!(parse_show("", &units(1)).is_err());
+
+        let two = format!("{}\n{}", block(0, "active", "a"), block(1, "failed", "b"));
+        assert_eq!(
+            parse_show(&two, &units(2)),
+            Ok(vec![Some("a".into()), None])
+        );
+        assert!(parse_show(&two, &units(3)).is_err(), "one is missing");
+        let swapped = format!("{}\n{}", block(1, "failed", "b"), block(0, "active", "a"));
+        assert!(parse_show(&swapped, &units(2)).is_err(), "never mixed up");
     }
 }

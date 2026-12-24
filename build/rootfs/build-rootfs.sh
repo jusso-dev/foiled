@@ -103,27 +103,28 @@ def put(directory, name, data, mode=0o644):
     os.chmod(path, mode)
 
 
-def numeric(value, table):
-    """A user or group from the image config: a number, or a name in `table`."""
-    if value.isdigit():
-        return int(value)
+def entry_for(value, table):
+    """The line of /etc/passwd or /etc/group for a name or a number."""
     path = os.path.join(inside("etc"), table)
     if os.path.isfile(path) and not os.path.islink(path):
         for line in open(path, errors="replace"):
             f = line.rstrip("\n").split(":")
-            if f[0] == value:
+            if len(f) > 2 and value in (f[0], f[2]):
                 return f
-    sys.exit(f"build-rootfs: {table} in the image has no {value}")
+    if not value.isdigit():
+        sys.exit(f"build-rootfs: {table} in the image has no {value}")
+    return None
 
 
+# As the OCI image specification has it: a user on its own, by name or number,
+# brings its primary group; an explicit group wins.
 user, _, group = (cfg.get("User") or "0").partition(":")
-uid = numeric(user, "passwd")
-gid = 0
-if isinstance(uid, list):
-    uid, gid = int(uid[2]), int(uid[3])
+account = entry_for(user, "passwd")
+uid = int(account[2]) if account else int(user)
+gid = int(account[3]) if account else 0
 if group:
-    gid = numeric(group, "group")
-    gid = int(gid[2]) if isinstance(gid, list) else gid
+    found = entry_for(group, "group")
+    gid = int(found[2]) if found else int(group)
 
 argv = (cfg.get("Entrypoint") or []) + (cfg.get("Cmd") or [])
 if not argv:

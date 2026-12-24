@@ -26,6 +26,8 @@ Group=foiled-agent
 UMask=0077
 ExecStartPre=/usr/bin/mkdir -p /var/lib/foiled/capture/%i
 ExecStart=/usr/bin/tcpdump -i foil-%i -n -U -C 100 -W 20 -w /var/lib/foiled/capture/%i/ring-${INVOCATION_ID}.pcap
+# Tried a few times. If it keeps failing, the agent stops the decoy: one that is
+# not recorded is not left published.
 Restart=on-failure
 RestartSec=2s
 

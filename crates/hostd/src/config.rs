@@ -212,7 +212,6 @@ public_key = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
         let c = HostConfig::parse(&text).unwrap();
         assert!(c.publicly_exposed);
         assert_eq!(c.sandbox_runtime, SandboxRuntime::Firecracker);
-        assert!(c.firecracker.packet_capture);
     }
 
     #[test]
@@ -236,7 +235,6 @@ public_key = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
         assert_eq!(c.sandbox_runtime, SandboxRuntime::Firecracker);
         assert_eq!(c.heartbeat_secs, 30);
         assert_eq!(c.firecracker.start_timeout_secs, 120);
-        assert!(c.firecracker.packet_capture);
     }
 
     #[test]

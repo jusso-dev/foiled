@@ -5,6 +5,7 @@
 //! foiled-vmctl unpublish <id>  close them and cut live sessions (foiled-publish@)
 //! foiled-vmctl import <rootfs.ext4> <entry.json>   approve an image (operator)
 //! foiled-vmctl check           is this host ready to run decoys? (operator)
+//! foiled-vmctl watch           stop everything if the ruleset is gone (foiled-watchdog)
 //! ```
 //!
 //! Everything but the short decoy id comes from root-owned files.
@@ -91,6 +92,13 @@ fn check_ruleset() -> Result<()> {
     ruleset::verify(&listing)
 }
 
+/// VM state is root's to write and the agent's to read.
+fn save_state(layout: &Layout, id: &str, vm: &VmState) -> Result<()> {
+    let path = layout.state(id);
+    state::write_json(&path, vm, 0o640)?;
+    lchown(&path, None, Some(agent_ids()?.1)).context("VM state")
+}
+
 /// Tell systemd the VM is about to start, so `systemctl start` returns only
 /// once every check has passed.
 fn notify_ready() -> Result<()> {
@@ -136,11 +144,11 @@ fn run(layout: &Layout, id: &str) -> Result<()> {
             gateway_v4: state::slot_host(slot, 1),
             frontend_v4: cfg.frontend_v4,
             ports: entry.ports.clone(),
+            unpublished: false,
         }
     };
     // Written before anything else exists, so cleanup always knows the slot.
-    state::write_json(&layout.state(id), &vm, 0o640)?;
-    lchown(layout.state(id), None, Some(agent.1)).context("VM state")?;
+    save_state(layout, id, &vm)?;
 
     jail::stage(layout, &cfg, entry, &vm, id, decoy_gid)?;
     let rw = layout.jail_root(id).join(jail::WRITABLE);
@@ -175,6 +183,10 @@ fn run(layout: &Layout, id: &str) -> Result<()> {
         .ok_or_else(|| Error::new("console writer has no pipe"))?
         .into();
 
+    // Errors go to the same capped log. In the journal, a hostile VMM could
+    // push out the host's own records.
+    let errors = pipe.try_clone().context("console writer")?;
+
     notify_ready()?;
     let e = Command::new(&cfg.jailer)
         .args(["--id", id])
@@ -187,11 +199,16 @@ fn run(layout: &Layout, id: &str) -> Result<()> {
         .args(["--netns", &net::netns_path(id)])
         // Limits come from the systemd unit, so the VMM stays in its cgroup.
         .args(["--cgroup-version", "2"])
+        // An escaped VMM could otherwise grow its drive until the host's
+        // system disk is full.
+        .arg("--resource-limit")
+        .arg(format!("fsize={}", jail::disk_bytes(&cfg, entry)))
         .args(["--", "--no-api", "--config-file", jail::VM_CONFIG])
         .args(["--level", "Error"])
         .env_clear()
         .stdin(Stdio::null())
         .stdout(pipe)
+        .stderr(errors)
         .exec();
     Err(Error(format!("{}: {e}", cfg.jailer.display())))
 }
@@ -231,6 +248,8 @@ fn console(layout: &Layout, id: &str, generation: &str) -> Result<()> {
 }
 
 /// Remove every published port that leads to this guest, then prove it.
+/// Callers hold the host lock: when a VM ends by itself, systemd stops the
+/// publish unit and cleans up the VM at the same moment.
 fn unpublish(vm: &VmState) -> Result<()> {
     let open = || -> Result<Vec<_>> {
         let mut all = Vec::new();
@@ -248,23 +267,76 @@ fn unpublish(vm: &VmState) -> Result<()> {
         }
     }
     for argv in net::flush_conntrack(vm) {
-        // conntrack exits 1 when nothing matched, which is the usual case.
-        let _ = sh(&argv, None);
+        match sh(&argv, None) {
+            // Exits 1 when nothing matched, which is the usual case.
+            Err(e) if !e.0.contains("0 flow entries") => return Err(e),
+            _ => {}
+        }
     }
     Ok(())
 }
 
+fn unpublish_unit(layout: &Layout, id: &str) -> Result<()> {
+    let _lock = state::lock(layout)?;
+    // No state means it is already cleaned up, which closes the ports first.
+    let Some(mut vm) = state::read_json::<VmState>(&layout.state(id))? else {
+        return Ok(());
+    };
+    // Recorded before the ports close, so there is no moment when a second
+    // start of the unit could open them again (`docs/rotation.md`, rule 2).
+    vm.unpublished = true;
+    save_state(layout, id, &vm)?;
+    unpublish(&vm)
+}
+
 fn publish(layout: &Layout, id: &str) -> Result<()> {
+    let _lock = state::lock(layout)?;
     let vm: VmState = state::read_json(&layout.state(id))?
         .ok_or_else(|| Error::new("no running VM to publish"))?;
+    if vm.unpublished {
+        return Err(Error::new("a generation is published at most once"));
+    }
     check_ruleset()?;
     sh(&words("nft -f -"), Some(&net::publish(&vm))).map(|_| ())
+}
+
+/// End every process of this VM's UID before touching its files. The VMM is
+/// dead by now, but one that was taken over may have left a child behind.
+fn kill_all(uid: u32) -> Result<()> {
+    for _ in 0..50 {
+        // Both exit 1 when there is nothing to match, the usual case.
+        if sh(&words(&format!("pgrep -u {uid}")), None).is_err() {
+            return Ok(());
+        }
+        let _ = sh(&words(&format!("pkill -KILL -u {uid}")), None);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err(Error(format!("processes of UID {uid} survive SIGKILL")))
+}
+
+/// ADR 0003, requirement 7: fail closed. Guests that are already running are
+/// only contained while the ruleset is loaded.
+fn watch() -> Result<()> {
+    let Err(e) = check_ruleset() else {
+        return Ok(());
+    };
+    let forwarding = sh(&words("sysctl -qw net.ipv4.ip_forward=0"), None);
+    sh(
+        &words("systemctl stop foiled-publish@* foiled-jailer@*"),
+        None,
+    )?;
+    forwarding?;
+    Err(Error(format!("stopped every decoy: {e}")))
 }
 
 /// Safe to repeat. Every step is tried even when an earlier one fails, and
 /// the slot is only given back once the guest is unreachable.
 fn cleanup(layout: &Layout, id: &str) -> Result<()> {
+    let _lock = state::lock(layout)?;
     let vm: Option<VmState> = state::read_json(&layout.state(id))?;
+    if let Some(vm) = &vm {
+        kill_all(vm.uid)?;
+    }
     let unpublished = vm.as_ref().map_or(Ok(()), unpublish);
     // The kernel removes the pair by itself once the VMM's namespace is gone,
     // which can happen between looking and deleting.
@@ -286,7 +358,6 @@ fn cleanup(layout: &Layout, id: &str) -> Result<()> {
     }
     jail::retire(layout, id, vm.as_ref(), agent_ids()?)?;
     unpublished?;
-    let _lock = state::lock(layout)?;
     let mut slots = Slots::load(layout)?;
     slots.release(id, now_ms());
     slots.save(layout)?;
@@ -333,7 +404,7 @@ fn check(layout: &Layout) -> Result<()> {
             .and_then(|_| lookup("/etc/group", "foiled-decoy"))
             .map(|_| "foiled-agent, foiled-decoy".into()),
     );
-    for tool in ["ip -V", "mkfs.ext4 -V", "conntrack -V"] {
+    for tool in ["ip -V", "mkfs.ext4 -V", "conntrack -V", "pgrep -V"] {
         report(tool, sh(&words(tool), None).map(|_| "found".into()));
     }
     let cfg = Config::load(layout);
@@ -396,17 +467,14 @@ fn main() {
     let result = match args[..] {
         ["import", rootfs, entry] => import(&layout, rootfs, entry),
         ["check"] => check(&layout),
+        ["watch"] => watch(),
         // Internal: started by `run`, without privileges.
         ["console", id, generation] if is_short_id(id) => console(&layout, id, generation),
         [cmd, id] if is_short_id(id) => {
             let r = match cmd {
                 "run" => run(&layout, id),
                 "publish" => publish(&layout, id),
-                "unpublish" => match state::read_json::<VmState>(&layout.state(id)) {
-                    Ok(Some(vm)) => unpublish(&vm),
-                    Ok(None) => Ok(()),
-                    Err(e) => Err(e),
-                },
+                "unpublish" => unpublish_unit(&layout, id),
                 "cleanup" => cleanup(&layout, id),
                 _ => Err(Error(format!("unknown command {cmd}"))),
             };
@@ -416,7 +484,7 @@ fn main() {
             r
         }
         _ => Err(Error::new(
-            "usage: foiled-vmctl run|cleanup|publish|unpublish <8 hex id> | import <rootfs> <entry.json> | check",
+            "usage: foiled-vmctl run|cleanup|publish|unpublish <8 hex id> | import <rootfs> <entry.json> | check | watch",
         )),
     };
     if let Err(e) = result {

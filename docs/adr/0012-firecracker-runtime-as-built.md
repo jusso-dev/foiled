@@ -22,7 +22,7 @@ ADR 0002 chose Firecracker for internet-facing decoys and sketched the runtime b
 | Unit | Runs |
 | --- | --- |
 | [`foiled-jailer@<id8>`](../../deploy/systemd/foiled-jailer@.service) | `foiled-vmctl run`, which checks, stages and wires the VM, then becomes the jailer, which becomes Firecracker. One process, so the spec is read once. |
-| [`foiled-capture@<id8>`](../../deploy/systemd/foiled-capture@.service) | `tcpdump` on `foil-<id8>`. A decoy that cannot be recorded is not published. |
+| [`foiled-capture@<id8>`](../../deploy/systemd/foiled-capture@.service) | `tcpdump` on `foil-<id8>`. A decoy is published only once packets are on disk, and stopped if recording ends for good. |
 | [`foiled-publish@<id8>`](../../deploy/systemd/foiled-publish@.service) | `foiled-vmctl publish`: opens the ports after the health check. Bound to the VM, so the ports close when it ends for any reason. |
 
 `foiled-vmctl` (`crates/vmctl`) is a small crate with no async runtime, no network client and no dependency on the agent. It takes only the short decoy id from its caller and decides everything else from files root owns:
@@ -37,6 +37,8 @@ ADR 0002 chose Firecracker for internet-facing decoys and sketched the runtime b
 | Nothing in a jail is trusted after its VM has run. A writable drive that is no longer the plain file root made is discarded. | `jail.rs` |
 
 This replaces the plan in ADR 0003 for the agent to hold `CAP_NET_ADMIN` and edit nftables itself.
+
+A check at start says nothing about later, so [`foiled-watchdog.timer`](../../deploy/systemd/foiled-watchdog.timer) repeats the ruleset check every 10 seconds as root. If it fails, IP forwarding goes off and every decoy stops. Restarting nftables stops them too.
 
 ### Network
 
@@ -59,11 +61,12 @@ A module needs an image built the same way from its own OCI image. A decoy made 
 
 - **Stop kills.** The ports close, then the VMM gets `SIGKILL`. There is no pause, so Firecracker runs with no API socket at all (`--no-api`).
 - **A forensic snapshot is the writable drive** of the stopped guest, copied read-only to `/var/lib/foiled/capture/forensics/<decoy_id>/g<generation>/` with a hashed manifest. It holds every change made to the image. **Guest memory is not captured**, so an implant that never touches disk is seen only in the packet capture and the logs.
+- **Lost evidence is reported.** Containment never waits for a snapshot, but if one fails the job result says so, and the original drive stays in `/srv/jailer/evidence/` instead of being wiped.
 - **There is no baseline restore.** Every rotation is a cold build from the image. A guest boots in a few seconds.
 
 ### Limits
 
-The systemd unit sets memory, CPU and task limits, and the VMM stays in the unit's cgroup so that stopping the unit always reaches it. Firecracker's own rate limiters cap network and disk.
+The systemd unit sets memory, CPU and task limits, and the VMM stays in the unit's cgroup so that stopping the unit always reaches it. Firecracker's own rate limiters cap network and disk, and no file the VMM writes can grow past the size of its drive. Each decoy also has an event rate (2,000 at once, then 40 a second), so flooding one decoy cannot push the evidence of the others out of the buffer.
 
 ## Consequences
 

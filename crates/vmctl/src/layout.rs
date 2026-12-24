@@ -1,5 +1,6 @@
 //! Where things live on a sandbox host (`docs/deploy/vps.md`).
 
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 /// The host side of one decoy is keyed by the first 8 hex characters of its
@@ -26,6 +27,8 @@ pub struct Layout {
     pub jail_base: PathBuf,
     /// Written by the agent: one directory per decoy. Never trusted.
     pub decoys: PathBuf,
+    /// Who must own the policy files: root, or the user running the tests.
+    pub owner: u32,
 }
 
 impl Default for Layout {
@@ -35,6 +38,7 @@ impl Default for Layout {
             run: "/run/foiled-vm".into(),
             jail_base: "/srv/jailer".into(),
             decoys: "/var/lib/foiled/guests/decoys".into(),
+            owner: 0,
         }
     }
 }
@@ -47,6 +51,7 @@ impl Layout {
             run: root.join("run"),
             jail_base: root.join("jailer"),
             decoys: root.join("decoys"),
+            owner: std::fs::metadata(root).map_or(0, |m| m.uid()),
         }
     }
 

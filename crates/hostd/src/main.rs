@@ -214,7 +214,9 @@ async fn run(cfg: HostConfig) {
             _ = tokio::signal::ctrl_c() => break,
             _ = poll.tick() => {
                 if let Err(e) = agent.run_jobs(now_ms()).await { eprintln!("foiled-hostd: {e}"); }
-                if let Err(e) = agent.flush_batches(4).await { eprintln!("foiled-hostd: {e}"); }
+                // The API takes 120 batches a minute from one host.
+                let batches = (cfg.poll_secs as usize * 3 / 2).clamp(1, 60);
+                if let Err(e) = agent.flush_batches(batches).await { eprintln!("foiled-hostd: {e}"); }
             }
             _ = beat.tick() => {
                 if let Err(e) = agent.heartbeat(now_ms()).await { eprintln!("foiled-hostd: {e}"); }
@@ -405,6 +407,7 @@ mod tests {
             decoy_id: "d1".into(),
             instance: "cid1".into(),
             running: true,
+            ready: true,
             params: Some(params),
             job_id: Some("j1".into()),
         };

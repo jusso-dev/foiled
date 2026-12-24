@@ -47,8 +47,27 @@ impl Rule<'_> {
     }
 
     fn accepts(&self) -> bool {
-        self.expr.iter().any(|e| {
-            e.get("accept").is_some() || e.get("return").is_some() || e.get("queue").is_some()
+        self.expr.iter().any(|e| e.get("accept").is_some())
+    }
+
+    /// Only statements this check understands. Anything else (a verdict map,
+    /// a quota, `return`, `queue`, `notrack`) could decide a packet's fate in
+    /// a way the walk below would miss.
+    fn understood(&self) -> bool {
+        const KNOWN: [&str; 9] = [
+            "match", "counter", "log", "limit", "accept", "drop", "reject", "jump", "goto",
+        ];
+        self.expr.iter().all(|e| {
+            e.as_object()
+                .is_some_and(|o| o.len() == 1 && o.keys().all(|k| KNOWN.contains(&k.as_str())))
+        })
+    }
+
+    /// Nothing but these statements, so the rule has no hidden condition.
+    fn only(&self, allowed: &[&str]) -> bool {
+        self.expr.iter().all(|e| {
+            e.as_object()
+                .is_some_and(|o| o.keys().all(|k| allowed.contains(&k.as_str())))
         })
     }
 
@@ -89,10 +108,30 @@ impl Rule<'_> {
         })
     }
 
-    /// No condition other than the decoy interface itself.
+    /// No condition other than the decoy interface itself. A rate limit is a
+    /// condition: what is over the limit carries on to the next rule.
     fn is_unconditional_for_decoys(&self) -> bool {
-        self.is_from_decoy() && self.matches().count() == 1
+        self.is_from_decoy()
+            && self.matches().count() == 1
+            && self.only(&["match", "counter", "log", "jump", "goto"])
     }
+}
+
+/// `fib saddr . iif oif missing`: the source is not routed back through the
+/// interface the packet came in on.
+fn is_reverse_path_check((left, op, right): (&Value, &str, &Value)) -> bool {
+    let fib = &left["fib"];
+    let has = |f: &str| {
+        fib["flags"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == f))
+    };
+    op == "=="
+        && right == &Value::Bool(false)
+        && fib["result"] == "oif"
+        && has("saddr")
+        && has("iif")
+        && !has("daddr")
 }
 
 /// Check the listing. `Ok` means a decoy interface can reach the resolver
@@ -104,6 +143,19 @@ pub fn verify(json: &str) -> Result<()> {
         .as_array()
         .ok_or_else(|| Error::new("isolation ruleset: nft listing has no objects"))?;
     let ours = |o: &Value| o["family"] == "inet" && o["table"] == "foiled";
+
+    // A dormant table is listed in full and filters nothing.
+    let table = items
+        .iter()
+        .filter_map(|i| i.get("table"))
+        .find(|t| t["family"] == "inet" && t["name"] == "foiled");
+    match table {
+        None => return bad("the table is missing".into()),
+        Some(t) if t.get("flags").is_some_and(|f| !f.is_null()) => {
+            return bad(format!("the table has flags: {}", t["flags"]));
+        }
+        Some(_) => {}
+    }
 
     let chain = |name: &str| {
         items
@@ -153,15 +205,10 @@ pub fn verify(json: &str) -> Result<()> {
     let in_chain = |name: &'static str| rules.iter().filter(move |r| r.chain == name);
     // A chain that ends in an unconditional drop, with nothing accepted.
     let drops = |name: &str| {
-        let mut body = rules.iter().filter(|r| r.chain == name).peekable();
-        body.peek().is_some()
-            && rules
-                .iter()
-                .filter(|r| r.chain == name)
-                .all(|r| !r.accepts() && r.target().is_none())
-            && body.any(|r| {
-                r.matches().next().is_none()
-                    && !r.expr.iter().any(|e| e.get("limit").is_some())
+        let body = || rules.iter().filter(|r| r.chain == name);
+        body().all(|r| r.understood() && !r.accepts() && r.target().is_none())
+            && body().any(|r| {
+                r.only(&["counter", "log", "drop"])
                     && r.expr.iter().any(|e| e.get("drop").is_some())
             })
     };
@@ -175,6 +222,11 @@ pub fn verify(json: &str) -> Result<()> {
                 closed = true;
                 break;
             }
+            if !r.understood() {
+                return bad(format!(
+                    "chain {name} has a rule for decoys that this check cannot follow"
+                ));
+            }
             let safe = r.only_replies() || (services_ok && r.only_to_services());
             let opens = r.accepts() || r.target().is_some_and(|t| !drops(t));
             if opens && !safe {
@@ -185,11 +237,23 @@ pub fn verify(json: &str) -> Result<()> {
             return bad(format!("chain {name} has no final drop for {DECOY_IF}"));
         }
     }
-    let spoof = in_chain("raw_prerouting").any(|r| {
-        r.is_from_decoy()
+    // Decoy packets must meet the source check before anything can let them
+    // skip the rest of the chain.
+    let mut spoof = false;
+    for r in in_chain("raw_prerouting").filter(|r| r.may_match_decoy()) {
+        if !r.understood() || r.accepts() {
+            break;
+        }
+        if r.is_from_decoy()
             && r.target().is_some_and(drops)
-            && r.matches().any(|(l, _, _)| l.get("fib").is_some())
-    });
+            && r.only(&["match", "counter", "log", "jump", "goto"])
+            && r.matches().count() == 2
+            && r.matches().any(is_reverse_path_check)
+        {
+            spoof = true;
+            break;
+        }
+    }
     if !spoof {
         return bad("decoy source addresses are not checked".into());
     }
@@ -227,6 +291,7 @@ mod tests {
     fn shipped() -> Vec<Value> {
         let mut v = vec![
             json!({"metainfo": {"json_schema_version": 1}}),
+            json!({"table": {"family": "inet", "name": "foiled", "handle": 1}}),
             base("forward", "forward", "drop"),
             base("input", "input", "accept"),
             base("raw_prerouting", "prerouting", "accept"),
@@ -294,7 +359,7 @@ mod tests {
             assert!(e.0.starts_with("isolation ruleset"), "{e}");
         }
         let mut v = shipped();
-        v[1]["chain"]["policy"] = json!("accept");
+        v[2]["chain"]["policy"] = json!("accept");
         assert!(check(v).unwrap_err().0.contains("default to drop"));
         for gone in ["drop_egress", "drop_host", "raw_prerouting", "forward"] {
             let v = shipped()
@@ -320,6 +385,93 @@ mod tests {
         ] {
             let chain = r["rule"]["chain"].as_str().unwrap().to_string();
             assert!(check(with(&chain, r.clone())).is_err(), "{r}");
+        }
+    }
+
+    #[test]
+    fn rules_the_check_cannot_follow_are_refused() {
+        let vmap = json!({"vmap": {"key": {"payload": {"protocol": "ip", "field": "daddr"}},
+            "data": {"set": [["198.51.100.7", {"accept": null}]]}}});
+        for chain in ["forward", "input"] {
+            for e in [
+                vmap.clone(),
+                json!({"vmap": {"key": {"payload": {"protocol": "ip", "field": "daddr"}}, "data": "@m"}}),
+                json!({"return": null}),
+                json!({"queue": {"num": 1}}),
+                json!({"quota": {"val": 1}}),
+                json!({"ct count": {"val": 1}}),
+            ] {
+                let r = rule(chain, vec![iif("foil-*"), e]);
+                assert!(check(with(chain, r.clone())).is_err(), "{r}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_closing_rule_with_a_limit_does_not_close() {
+        for (chain, to) in [("forward", "drop_egress"), ("input", "drop_host")] {
+            let mut v = shipped();
+            for i in &mut v {
+                if i["rule"]["chain"] == chain && i["rule"]["expr"][1]["jump"]["target"] == to {
+                    *i = rule(
+                        chain,
+                        vec![
+                            iif("foil-*"),
+                            json!({"limit": {"rate": 20, "per": "second"}}),
+                            jump(to),
+                        ],
+                    );
+                }
+            }
+            assert!(check(v).is_err(), "{chain}");
+        }
+    }
+
+    #[test]
+    fn a_dormant_table_or_an_early_accept_is_refused() {
+        let mut v = shipped();
+        v[1]["table"]["flags"] = json!(["dormant"]);
+        assert!(check(v).unwrap_err().0.contains("flags"));
+        let v = shipped()
+            .into_iter()
+            .filter(|i| i.get("table").is_none())
+            .collect();
+        assert!(check(v).is_err());
+        for early in [
+            rule("raw_prerouting", vec![accept()]),
+            rule("raw_prerouting", vec![iif("foil-*"), accept()]),
+            rule(
+                "raw_prerouting",
+                vec![iif("foil-*"), json!({"notrack": null})],
+            ),
+        ] {
+            let mut v = shipped();
+            let at = v
+                .iter()
+                .position(|i| i["rule"]["chain"] == "raw_prerouting")
+                .unwrap();
+            v.insert(at, early.clone());
+            assert!(check(v).is_err(), "{early}");
+        }
+    }
+
+    #[test]
+    fn only_a_strict_reverse_path_check_counts() {
+        for (op, result, flags, right) in [
+            ("==", "oif", vec!["daddr", "iif"], json!(false)),
+            ("==", "oif", vec!["saddr"], json!(false)),
+            ("==", "type", vec!["saddr", "iif"], json!(false)),
+            ("!=", "oif", vec!["saddr", "iif"], json!(false)),
+            ("==", "oif", vec!["saddr", "iif"], json!(true)),
+        ] {
+            let mut v = shipped();
+            for i in &mut v {
+                if i["rule"]["chain"] == "raw_prerouting" {
+                    i["rule"]["expr"][1] = json!({"match": {"op": op,
+                        "left": {"fib": {"result": result, "flags": flags}}, "right": right}});
+                }
+            }
+            assert!(check(v).is_err(), "{op} {result} {flags:?}");
         }
     }
 

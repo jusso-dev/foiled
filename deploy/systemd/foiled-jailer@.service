@@ -26,6 +26,10 @@
 Description=Foiled decoy micro-VM %i
 Documentation=https://github.com/jusso-dev/foiled/blob/main/docs/deploy/vps.md
 After=network-online.target nftables.service
+# Restarting nftables empties the ruleset for a moment, and connections a guest
+# opens then would outlive the gap. The guests stop with it. They do not come
+# back by themselves: a generation runs once, so the control plane rotates them.
+PartOf=nftables.service
 RequiresMountsFor=/var/lib/foiled/guests /srv/jailer
 
 [Service]
@@ -61,10 +65,13 @@ LimitCORE=0
 NoNewPrivileges=yes
 # What the jailer and foiled-vmctl need while they are still root. Firecracker
 # itself runs with none after the jailer drops privileges.
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_MKNOD CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID CAP_NET_ADMIN CAP_SYS_RESOURCE
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_MKNOD CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_KILL
 
 ProtectSystem=strict
-ReadWritePaths=/srv/jailer /run/netns /run/foiled-vm -/var/lib/foiled/guests/decoys/%i
+# /var/lib/foiled is for the console writer, which runs as foiled-agent. Named
+# as a whole because the agent owns everything below it, and a link it planted
+# there must not decide what this unit may write.
+ReadWritePaths=/srv/jailer /run/netns /run/foiled-vm /var/lib/foiled
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelModules=yes

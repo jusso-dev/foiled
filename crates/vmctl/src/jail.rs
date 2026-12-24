@@ -3,7 +3,7 @@
 
 use std::fs::{self, File, Permissions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, lchown};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown, lchown};
 use std::path::Path;
 
 use serde_json::json;
@@ -97,6 +97,11 @@ pub fn vm_config(cfg: &Config, entry: &ImageEntry, vm: &VmState) -> serde_json::
     })
 }
 
+/// Size of the writable drive, and the most the VMM may write to any file.
+pub fn disk_bytes(cfg: &Config, entry: &ImageEntry) -> u64 {
+    u64::from(entry.disk_mib.unwrap_or(cfg.disk_mib)) << 20
+}
+
 /// Build the jail root: a verified kernel and image, an empty writable
 /// drive owned by the VM's UID, and the VM configuration.
 pub fn stage(
@@ -127,8 +132,9 @@ pub fn stage(
     }
 
     let rw = root.join(WRITABLE);
-    let disk = u64::from(entry.disk_mib.unwrap_or(cfg.disk_mib)) << 20;
-    new_file(&rw, 0o600)?.set_len(disk).context(rw.display())?;
+    new_file(&rw, 0o600)?
+        .set_len(disk_bytes(cfg, entry))
+        .context(rw.display())?;
     lchown(&rw, Some(vm.uid), Some(decoy_gid)).context(rw.display())?;
 
     let conf = serde_json::to_vec_pretty(&vm_config(cfg, entry, vm)).context("encode")?;
@@ -137,25 +143,45 @@ pub fn stage(
         .context(VM_CONFIG)
 }
 
+/// Give the drive to the agent, if it is still the plain file root made.
+fn hand_over(path: &Path, vm_uid: u32, agent: (u32, u32)) -> Result<()> {
+    let f = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .context("open")?;
+    let m = f.metadata().context("stat")?;
+    if !m.is_file() || m.nlink() != 1 || m.uid() != vm_uid {
+        return Err(Error::new("it was replaced"));
+    }
+    f.set_permissions(Permissions::from_mode(0o400))
+        .context("chmod")?;
+    fchown(&f, Some(agent.0), Some(agent.1)).context("chown")
+}
+
 /// After the VM has stopped: hand its writable drive to the agent as
 /// evidence, then delete the jail. The jail belonged to the VMM's UID, so a
 /// drive that is not the plain file we created is not touched.
 pub fn retire(layout: &Layout, id: &str, vm: Option<&VmState>, agent: (u32, u32)) -> Result<()> {
     let rw = layout.jail_root(id).join(WRITABLE);
-    if let (Some(vm), Ok(m)) = (vm, fs::symlink_metadata(&rw)) {
-        if m.is_file() && m.nlink() == 1 && m.uid() == vm.uid {
-            let dir = layout.evidence(id, vm.generation);
-            fs::create_dir_all(&dir).context(dir.display())?;
-            let kept = dir.join(WRITABLE);
-            fs::rename(&rw, &kept).context("keep the writable drive")?;
-            fs::set_permissions(&kept, Permissions::from_mode(0o400)).context(kept.display())?;
-            lchown(&kept, Some(agent.0), Some(agent.1)).context(kept.display())?;
+    if let Some(vm) = vm
+        && fs::symlink_metadata(&rw).is_ok()
+    {
+        let dir = layout.evidence(id, vm.generation);
+        fs::create_dir_all(&dir).context(dir.display())?;
+        // Moved out of the VMM's reach first, then judged by descriptor.
+        // Renaming moves a link itself, never what it points at.
+        let kept = dir.join(WRITABLE);
+        fs::rename(&rw, &kept).context("keep the writable drive")?;
+        if let Err(e) = hand_over(&kept, vm.uid, agent) {
+            eprintln!("foiled-vmctl: {id}: writable drive not kept as evidence: {e}");
+            fs::remove_file(&kept).context(kept.display())?;
+            fs::remove_dir(&dir).context(dir.display())?;
+        } else {
             // Last: from here on the directory is the agent's to empty, and
             // root does not write in it again.
             fs::set_permissions(&dir, Permissions::from_mode(0o700)).context(dir.display())?;
             lchown(&dir, Some(agent.0), Some(agent.1)).context(dir.display())?;
-        } else {
-            eprintln!("foiled-vmctl: {id}: writable drive was replaced; not kept as evidence");
         }
     }
     let jail = layout.jail(id);
@@ -268,6 +294,7 @@ mod tests {
             gateway_v4: slot_host(0, 1),
             frontend_v4: cfg.frontend_v4,
             ports: entry.ports.clone(),
+            unpublished: false,
         };
         Host {
             _dir: dir,

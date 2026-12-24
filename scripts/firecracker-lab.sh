@@ -68,7 +68,7 @@ cleanup() {
   local status=$?
   set +e
   [ "$status" -ne 0 ] && diagnose
-  sudo systemctl stop foiled-hostd 'foiled-publish@*' 'foiled-capture@*' 'foiled-jailer@*' 2>/dev/null
+  sudo systemctl stop foiled-watchdog.timer foiled-hostd 'foiled-publish@*' 'foiled-capture@*' 'foiled-jailer@*' 2>/dev/null
   for p in ${PIDS[@]+"${PIDS[@]}"}; do sudo kill "$p" 2>/dev/null; done
   sudo ip netns del attacker 2>/dev/null
   sudo nft delete table inet foiled 2>/dev/null
@@ -139,7 +139,7 @@ for u in foiled-agent foiled-decoy; do
 done
 sudo install -m 0644 deploy/tmpfiles.d/foiled.conf /etc/tmpfiles.d/foiled.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/foiled.conf
-sudo install -m 0644 deploy/systemd/foiled-*.service /etc/systemd/system/
+sudo install -m 0644 deploy/systemd/foiled-* /etc/systemd/system/
 sudo install -m 0644 deploy/polkit/50-foiled-hostd.rules /etc/polkit-1/rules.d/
 sudo systemctl daemon-reload
 sudo systemctl restart polkit
@@ -212,6 +212,17 @@ sudo ip netns exec attacker python3 -m http.server 80 --bind "$ATTACKER" --direc
 PIDS+=($!)
 python3 -m http.server 9999 --bind 0.0.0.0 --directory "$WORK/fc" >/dev/null 2>&1 &
 PIDS+=($!)
+sudo ip netns exec attacker python3 -I scripts/firecracker-lab/udp-echo.py "$ATTACKER" 53 &
+PIDS+=($!)
+# A cloud host has a real metadata service. Elsewhere, the attacker plays it.
+if ! curl -s -m 3 -o /dev/null http://169.254.169.254/; then
+  attacker ip addr add 169.254.169.254/32 dev lo
+  sudo ip route add 169.254.169.254/32 via "$ATTACKER"
+  sudo ip netns exec attacker python3 -m http.server 80 --bind 169.254.169.254 --directory "$WORK/fc" >/dev/null 2>&1 &
+  PIDS+=($!)
+fi
+wait_for "a metadata service" 10 curl -s -m 3 -o /dev/null http://169.254.169.254/
+wait_for "the attacker's DNS port" 10 python3 -I scripts/firecracker-lab/udp-echo.py --ask "$ATTACKER" 53
 wait_for "the attacker's server" 10 curl -sf -o /dev/null "http://$ATTACKER/"
 wait_for "the host's server" 10 attacker curl -sf -o /dev/null "http://$FRONTEND:9999/"
 # Docker sets the iptables FORWARD policy to drop. The nftables table under
@@ -362,6 +373,21 @@ ip -o link | grep -q 'foil-' && fail "an interface is left behind"
 [ -z "$(sudo ls -A /var/lib/foiled/guests/decoys)" ] || fail "a decoy directory is left behind"
 [ -z "$(sudo find "$EVIDENCE" -type f)" ] || fail "a writable drive is left behind"
 sudo nft list map inet foiled published_tcp | grep -q "$FRONTEND" && fail "a port is still published"
+
+log "16. Closed ports stay closed, and losing the ruleset stops every decoy"
+LAST_ID="$(launch emulator/redis/7.0)"
+wait_for "a decoy to lose" 90 is "$LAST_ID" healthy
+sudo systemctl start foiled-watchdog.timer
+sleep 12
+unit "foiled-jailer@${LAST_ID:0:8}" || fail "the watchdog stopped a contained decoy"
+# Ports that have closed once stay closed, whatever the agent asks for.
+AGENT=(sudo -u foiled-agent systemctl --no-ask-password)
+"${AGENT[@]}" stop "foiled-publish@${LAST_ID:0:8}.service" || fail "the agent cannot unpublish"
+"${AGENT[@]}" start "foiled-publish@${LAST_ID:0:8}.service" 2>/dev/null && fail "a generation was published twice"
+closed 6379 || fail "the port is open again"
+sudo nft delete table inet foiled
+wait_for "the decoy to be stopped" 25 sh -c "! pgrep -x firecracker"
+[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 0 ] || fail "forwarding is still on"
 
 echo
 echo "Firecracker lab passed on $ARCH."

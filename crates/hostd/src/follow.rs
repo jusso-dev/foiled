@@ -6,7 +6,7 @@
 use std::net::Ipv4Addr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use foiled_core::agent::DecoyParams;
 use foiled_core::capture::{CaptureEvent, MAX_EVENT_BYTES};
@@ -58,11 +58,48 @@ pub async fn follow(
     }
 }
 
-/// The honeypot range (ADR 0003). The host firewall drops these sources on
-/// the way in, so on a micro-VM only the agent's own health probes have one.
+/// The part of the honeypot range that holds decoys (ADR 0003). The host
+/// firewall drops these sources on the way in, so in a micro-VM's log only
+/// the agent's own health probes have one. `10.85.0.0/24` is left out: a TLS
+/// frontend there passes on real visitors.
 fn is_probe(ip: &str) -> bool {
     ip.parse::<Ipv4Addr>()
-        .is_ok_and(|a| a.octets()[..2] == [10, 85])
+        .is_ok_and(|a| a.octets()[..2] == [10, 85] && a.octets()[2] != 0)
+}
+
+/// Events one decoy may add to the shared buffer: a burst, then a steady
+/// rate. Without it, anyone who floods one decoy pushes every other decoy's
+/// evidence out of the buffer.
+struct Allowance {
+    left: f64,
+    at: Instant,
+    suppressed: u64,
+}
+
+impl Allowance {
+    const BURST: f64 = 2000.0;
+    const PER_SEC: f64 = 40.0;
+
+    fn new(now: Instant) -> Self {
+        Allowance {
+            left: Self::BURST,
+            at: now,
+            suppressed: 0,
+        }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        let earned = now.duration_since(self.at).as_secs_f64() * Self::PER_SEC;
+        self.left = (self.left + earned).min(Self::BURST);
+        self.at = now;
+        if self.left >= 1.0 {
+            self.left -= 1.0;
+            true
+        } else {
+            self.suppressed += 1;
+            false
+        }
+    }
 }
 
 async fn pump_events<R: AsyncRead + Unpin>(
@@ -74,12 +111,26 @@ async fn pump_events<R: AsyncRead + Unpin>(
 ) {
     let mut reader = BufReader::new(from);
     let mut line = Vec::new();
+    let mut allowance = Allowance::new(Instant::now());
     while let Ok(true) = next_record(&mut reader, &mut line).await {
-        if let Ok(line) = std::str::from_utf8(&line)
-            && let Some(e) = line_to_event(decoy_id, params, line)
-            && !(skip_probes && is_probe(&e.src.ip))
-            && tx.send(e).await.is_err()
-        {
+        let Some(e) = std::str::from_utf8(&line)
+            .ok()
+            .and_then(|l| line_to_event(decoy_id, params, l))
+            .filter(|e| !(skip_probes && is_probe(&e.src.ip)))
+        else {
+            continue;
+        };
+        if !allowance.take(Instant::now()) {
+            // Still in the console log on this host, up to its size cap.
+            if allowance.suppressed.is_power_of_two() {
+                eprintln!(
+                    "foiled-hostd: decoy {decoy_id} is over its event rate, {} not sent",
+                    allowance.suppressed
+                );
+            }
+            continue;
+        }
+        if tx.send(e).await.is_err() {
             return;
         }
     }
@@ -126,9 +177,19 @@ async fn tail<W: AsyncWrite + Unpin>(path: &Path, live: &Path, mut out: W) -> st
     }
     let mut buf = vec![0u8; 32 * 1024];
     let mut current: Option<(tokio::fs::File, u64)> = None;
+    let mut started = false;
     loop {
         // Looked at before reading, so nothing written in between is lost.
-        let ended = !tokio::fs::try_exists(live).await.unwrap_or(true);
+        let exists = async |p: &Path| tokio::fs::try_exists(p).await.unwrap_or(true);
+        let running = exists(live).await;
+        // The follower can be here before the VM is. That is not the end,
+        // unless the decoy itself has gone.
+        started = started || running || exists(path).await;
+        let gone = match path.parent() {
+            Some(dir) => !exists(dir).await,
+            None => true,
+        };
+        let ended = !running && (started || gone);
         if let Some((file, inode)) = &mut current {
             let n = file.read(&mut buf).await?;
             if n > 0 {
@@ -187,13 +248,14 @@ mod tests {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let (path, live) = (dir.path().join("console-g1.log"), dir.path().join("live"));
-        std::fs::write(&live, "").unwrap();
         let (w, mut r) = tokio::io::duplex(1024);
         let (p, l) = (path.clone(), live.clone());
         let task = tokio::spawn(async move { tail(&p, &l, w).await });
 
-        // The file may not exist yet when the follower starts.
-        tokio::time::sleep(POLL / 2).await;
+        // Neither the VM nor its console exists yet when the follower starts.
+        tokio::time::sleep(POLL * 2).await;
+        assert!(!task.is_finished(), "waits for the VM");
+        std::fs::write(&live, "").unwrap();
         let mut f = std::fs::File::create(&path).unwrap();
         write!(f, "one\npart").unwrap();
         tokio::time::sleep(POLL * 2).await;
@@ -211,10 +273,47 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn a_follower_ends_with_a_decoy_that_never_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let decoy = dir.path().join("decoy");
+        std::fs::create_dir(&decoy).unwrap();
+        let (path, live) = (decoy.join("console-g1.log"), dir.path().join("live"));
+        let task = tokio::spawn(async move { tail(&path, &live, tokio::io::sink()).await });
+        tokio::time::sleep(POLL * 2).await;
+        assert!(!task.is_finished());
+        std::fs::remove_dir(&decoy).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
     #[test]
-    fn only_the_honeypot_range_counts_as_a_probe() {
+    fn a_flood_is_cut_to_a_steady_rate() {
+        let t0 = Instant::now();
+        let mut a = Allowance::new(t0);
+        let sent = (0..10_000).filter(|_| a.take(t0)).count();
+        assert_eq!((sent, a.suppressed), (2000, 8000));
+        let later = t0 + Duration::from_secs(10);
+        assert_eq!((0..10_000).filter(|_| a.take(later)).count(), 400);
+        let rested = later + Duration::from_secs(3600);
+        assert_eq!((0..10_000).filter(|_| a.take(rested)).count(), 2000);
+    }
+
+    #[test]
+    fn only_decoy_addresses_count_as_a_probe() {
         assert!(is_probe("10.85.1.1"));
-        for real in ["203.0.113.7", "10.86.0.1", "", "::1", "10.85.1"] {
+        // The last one is the optional TLS frontend.
+        for real in [
+            "203.0.113.7",
+            "10.86.0.1",
+            "",
+            "::1",
+            "10.85.1",
+            "10.85.0.10",
+        ] {
             assert!(!is_probe(real), "{real}");
         }
     }

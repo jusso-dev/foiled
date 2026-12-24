@@ -114,6 +114,7 @@ fn envelope_to_event(decoy_id: &str, params: &DecoyParams, line: &str) -> Option
     if let Some(h) = e.hook.as_mut() {
         h.catalogue_id = params.catalogue_id.clone();
         h.request_slice_ref = None;
+        h.implant_refs.clear();
     }
     // One event ingest refuses would hold up the rest of its batch.
     e.problems(crate::runtime::now_ms()).is_empty().then_some(e)
@@ -328,6 +329,21 @@ mod tests {
         assert_eq!(e.decoy_kind, DecoyKind::Emulation);
         assert_ne!(e.event_id, "chosen-by-the-guest");
         assert_eq!(e.payload_ref, None);
+        let mut hook: Value = serde_json::from_str(&line).unwrap();
+        hook["channel"] = "hook".into();
+        hook["hook"] = serde_json::json!({
+            "hook_id": "redis.module-load", "catalogue_id": "other/x/1", "stage": "trigger",
+            "sequence_no": 1, "t_offset_ms": 0, "implant_refs": ["r2://evidence/t9/x/_/quarantine/aa"]
+        });
+        let h = line_to_event("d1", &p, &hook.to_string())
+            .unwrap()
+            .hook
+            .unwrap();
+        assert_eq!(h.catalogue_id, "emulator/redis/7.0");
+        assert!(
+            h.implant_refs.is_empty(),
+            "evidence is only cited by the host"
+        );
         assert_eq!((e.attempt_id, e.tenant_id), (None, None));
         assert_eq!(e.data["command"], "PING");
         assert!(line_to_event("d1", &p, "[    0.1] Linux version").is_none());

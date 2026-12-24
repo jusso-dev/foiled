@@ -175,6 +175,7 @@ mod tests {
                     protocol: Proto::Udp,
                 },
             ],
+            unpublished: false,
         }
     }
 

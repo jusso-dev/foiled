@@ -92,6 +92,9 @@ pub struct Guest {
     pub decoy_id: String,
     pub instance: String,
     pub running: bool,
+    /// Started in full: healthy once, and open to attackers. A guest can run
+    /// without this when the agent died part way through a start.
+    pub ready: bool,
     pub params: Option<DecoyParams>,
     pub job_id: Option<String>,
 }

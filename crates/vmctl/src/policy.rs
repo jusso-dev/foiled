@@ -2,7 +2,7 @@
 
 use std::io::Read;
 use std::net::Ipv4Addr;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -126,6 +126,20 @@ pub fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Policy only counts if nobody but root could have written it. An operator
+/// who makes `/etc/foiled` writable for some other file would otherwise hand
+/// the agent its own allow-list.
+pub fn check_trusted(layout: &Layout, path: &Path) -> Result<()> {
+    let m = std::fs::symlink_metadata(path).context(path.display())?;
+    if m.uid() != layout.owner || m.mode() & 0o022 != 0 || m.file_type().is_symlink() {
+        return Err(Error(format!(
+            "{} must be owned by root and writable by nobody else",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let c: Config = toml::from_str(text).context("vmctl.toml")?;
@@ -145,9 +159,11 @@ impl Config {
             return Err(Error::new("vmctl.toml: vcpus must be 1 to 8"));
         }
         check_size("vmctl.toml", c.mem_mib, c.disk_mib)?;
-        if c.uid_base < 100_000 {
+        // The last UID (all bits set) means "no change" to the kernel.
+        let last = c.uid_base.checked_add(crate::state::MAX_SLOTS);
+        if c.uid_base < 100_000 || last.is_none() {
             return Err(Error::new(
-                "vmctl.toml: uid_base must be 100000 or more, clear of real accounts",
+                "vmctl.toml: uid_base must be 100000 or more, clear of real accounts, with room for 1000 UIDs",
             ));
         }
         if c.net_mbit == 0 || c.frontend_v4.is_unspecified() || c.frontend_v4.is_loopback() {
@@ -160,6 +176,8 @@ impl Config {
 
     pub fn load(layout: &Layout) -> Result<Self> {
         let path = layout.config();
+        check_trusted(layout, &layout.etc)?;
+        check_trusted(layout, &path)?;
         let text = std::fs::read_to_string(&path).context(path.display())?;
         Self::parse(&text)
     }
@@ -199,12 +217,15 @@ impl ImageEntry {
 /// the lot: a host whose policy cannot be read runs nothing.
 pub fn load_allowlist(layout: &Layout) -> Result<Vec<ImageEntry>> {
     let dir = layout.allowlist();
+    check_trusted(layout, &layout.etc)?;
+    check_trusted(layout, &dir)?;
     let mut out: Vec<ImageEntry> = Vec::new();
     for f in std::fs::read_dir(&dir).context(dir.display())? {
         let path = f.context(dir.display())?.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
+        check_trusted(layout, &path)?;
         let text = std::fs::read_to_string(&path).context(path.display())?;
         let e: ImageEntry = serde_json::from_str(&text).context(path.display())?;
         e.check()?;
@@ -384,6 +405,36 @@ mod tests {
     }
 
     #[test]
+    fn policy_somebody_else_could_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut layout = Layout::under(dir.path());
+        std::fs::create_dir_all(layout.allowlist()).unwrap();
+        let mode = |p: &Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        assert!(load_allowlist(&layout).is_ok());
+        for open in [layout.etc.clone(), layout.allowlist()] {
+            mode(&open, 0o775);
+            assert!(load_allowlist(&layout).is_err(), "{}", open.display());
+            mode(&open, 0o755);
+        }
+        let file = layout.allowlist().join("a.json");
+        std::fs::write(&file, serde_json::to_vec(&entry()).unwrap()).unwrap();
+        mode(&file, 0o666);
+        assert!(load_allowlist(&layout).is_err());
+        mode(&file, 0o640);
+        assert!(load_allowlist(&layout).is_ok());
+        layout.owner += 1;
+        assert!(
+            load_allowlist(&layout)
+                .unwrap_err()
+                .0
+                .contains("owned by root")
+        );
+    }
+
+    #[test]
     fn config_defaults_and_refusals() {
         let base = format!(
             "frontend_v4 = \"203.0.113.20\"\nkernel_sha256 = \"{}\"\n",
@@ -394,6 +445,8 @@ mod tests {
         assert_eq!(c.uid_base, 200_000);
         for bad in [
             "uid_base = 0",
+            "uid_base = 4294967295",
+            "uid_base = 4294966296",
             "vcpus = 0",
             "mem_mib = 1",
             "mem_mib = 999999",

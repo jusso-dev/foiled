@@ -9,8 +9,10 @@ host_id = "host-example-1"
 # The mTLS ingest hostname. Placeholder: never commit real zone names.
 api_base = "https://ingest.example.invalid"
 # Written by `foiled-hostd enrol` and by certificate renewals (owner-only).
-client_cert = "/etc/foiled/host.crt"
-client_key = "/etc/foiled/host.key"
+# Renewal replaces these, so they live where the agent can write, never in
+# /etc/foiled: that holds root's policy and must not be writable by the agent.
+client_cert = "/var/lib/foiled/identity/host.crt"
+client_key = "/var/lib/foiled/identity/host.key"
 state_dir = "/var/lib/foiled"
 
 # Assume public exposure unless this is a lab box with no public address.
@@ -38,12 +40,10 @@ buffer_max_bytes = 1073741824
 heartbeat_secs = 30
 poll_secs = 5
 
-# Firecracker runtime. These are the defaults.
+# Firecracker runtime. This is the default.
 [firecracker]
 # Boot plus the first health check. A decoy that takes longer has failed.
 start_timeout_secs = 120
-# Record each decoy's packets. A decoy that cannot be recorded is not published.
-packet_capture = true
 
 # The control plane's job signing public key(s). Add the next key before
 # rotating, remove the old one after.

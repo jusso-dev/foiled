@@ -37,18 +37,42 @@ fn compromised(job: &JobBody) -> bool {
         .is_some_and(|r| r.code.indicates_compromise())
 }
 
+/// Evidence steps are best effort: losing them must not block containment.
+/// What was lost goes in the job result, so nobody assumes it was kept.
+fn gather(rt: &dyn Runtime, id: &str, snapshot: bool) -> Option<String> {
+    let mut lost = Vec::new();
+    if let Err(e) = rt.capture_flush(id) {
+        lost.push(format!("capture flush failed: {e}"));
+    }
+    if snapshot && let Err(e) = rt.snapshot(id, SnapshotKind::Forensic) {
+        lost.push(format!("no forensic snapshot: {e}"));
+    }
+    (!lost.is_empty()).then(|| lost.join("; "))
+}
+
+fn with_detail(mut result: JobResult, note: Option<String>) -> JobResult {
+    if let Some(note) = note {
+        result.detail = Some(match result.detail {
+            Some(d) => format!("{d}; {note}"),
+            None => note,
+        });
+    }
+    result
+}
+
 /// Stop, flush capture, take a forensic snapshot when the reason suggests
 /// compromise (best effort), destroy. Returns an error only for steps that
-/// matter for containment.
-fn tear_down(rt: &dyn Runtime, job: &JobBody) -> Result<(), (Option<DecoyState>, RuntimeError)> {
+/// matter for containment, and otherwise a note about any evidence lost.
+fn tear_down(
+    rt: &dyn Runtime,
+    job: &JobBody,
+) -> Result<Option<String>, (Option<DecoyState>, RuntimeError)> {
     let id = job.decoy_id.as_str();
     rt.stop(id).map_err(|e| (None, e))?;
-    // Evidence steps are best effort: losing them must not block containment.
-    let _ = rt.capture_flush(id);
-    if compromised(job) {
-        let _ = rt.snapshot(id, SnapshotKind::Forensic);
-    }
-    rt.destroy(id).map_err(|e| (Some(DecoyState::Stopped), e))
+    let note = gather(rt, id, compromised(job));
+    rt.destroy(id)
+        .map(|()| note)
+        .map_err(|e| (Some(DecoyState::Stopped), e))
 }
 
 fn build(rt: &dyn Runtime, job: &JobBody) -> Result<(), RuntimeError> {
@@ -94,30 +118,31 @@ pub fn execute(rt: &dyn Runtime, job: &JobBody) -> JobResult {
             };
             // A compromised predecessor is contained even when no successor
             // can start: stopped, snapshotted and destroyed first.
-            if let Err((state, e)) = tear_down(rt, job) {
-                return failed(job, state, e);
-            }
-            if let Err(e) = checked {
-                return failed(job, Some(DecoyState::Failed), e);
-            }
-            match build(rt, job) {
-                Ok(()) => ok(job, Some(DecoyState::Healthy)),
-                Err(e) => {
-                    let stopped = rt.stop(id).is_ok();
-                    failed(job, stopped.then_some(DecoyState::Failed), e)
-                }
-            }
+            let note = match tear_down(rt, job) {
+                Ok(note) => note,
+                Err((state, e)) => return failed(job, state, e),
+            };
+            let result = match checked {
+                Err(e) => failed(job, Some(DecoyState::Failed), e),
+                Ok(()) => match build(rt, job) {
+                    Ok(()) => ok(job, Some(DecoyState::Healthy)),
+                    Err(e) => {
+                        let stopped = rt.stop(id).is_ok();
+                        failed(job, stopped.then_some(DecoyState::Failed), e)
+                    }
+                },
+            };
+            with_detail(result, note)
         }
         JobKind::DecoyMarkCompromised => {
             if let Err(e) = rt.stop(id) {
                 return failed(job, None, e);
             }
-            let _ = rt.capture_flush(id);
-            let _ = rt.snapshot(id, SnapshotKind::Forensic);
-            ok(job, Some(DecoyState::Quarantined))
+            let note = gather(rt, id, true);
+            with_detail(ok(job, Some(DecoyState::Quarantined)), note)
         }
         JobKind::DecoyDestroy => match tear_down(rt, job) {
-            Ok(()) => ok(job, Some(DecoyState::Destroyed)),
+            Ok(note) => with_detail(ok(job, Some(DecoyState::Destroyed)), note),
             Err((state, e)) => failed(job, state, e),
         },
         JobKind::DecoySnapshot => match rt.snapshot(id, SnapshotKind::Forensic) {
@@ -246,7 +271,22 @@ mod tests {
             &rt,
             &job(JobKind::DecoyDestroy, Some(ReasonCode::YaraMatch)),
         );
+        assert_eq!(r.outcome, JobOutcome::Succeeded);
         assert_eq!(r.decoy_state, Some(DecoyState::Destroyed));
+        let detail = r.detail.unwrap();
+        assert!(detail.contains("no forensic snapshot"), "{detail}");
+        for kind in [JobKind::DecoyRotate, JobKind::DecoyMarkCompromised] {
+            let r = execute(&rt, &job(kind, Some(ReasonCode::YaraMatch)));
+            assert_eq!(r.outcome, JobOutcome::Succeeded);
+            assert!(r.detail.unwrap().contains("no forensic snapshot"));
+        }
+        // A routine rotation takes no snapshot, so it has none to lose.
+        let rt = FakeRuntime::failing_when(|c| matches!(c, Call::Snapshot(_)));
+        let r = execute(
+            &rt,
+            &job(JobKind::DecoyRotate, Some(ReasonCode::MaxLifetime)),
+        );
+        assert_eq!(r.detail, None);
     }
 
     #[test]

@@ -145,7 +145,7 @@ The agent applies each job's network changes as one atomic nftables transaction 
 | `decoy.rotate` (#8) | Freeze networking (remove published elements, flush conntrack), flush capture, destroy, create the replacement in a new slot, re-add published elements to the new guest. |
 | `decoy.destroy` | Remove published elements; flush conntrack; stop the guest; delete the namespace, veth, tap or bridge; remove `/etc/netns/foiled-<id8>`; release the slot after the cool-down. |
 | `host.drain` | Remove every published element first, then stop decoys. |
-| Watchdog (every 10 s) | Check the table is present and the forward policy is drop. If not, set `net.ipv4.ip_forward=0`, stop publishing and report it in the heartbeat. |
+| Watchdog (every 10 s, `foiled-watchdog.timer`) | Check the ruleset as at each VM start. If it is missing or changed, set `net.ipv4.ip_forward=0` and stop every decoy. The heartbeat then shows none running. |
 
 The capture layer (#9) attaches to the host-side `foil-*` interface. Because inbound traffic is not source-NATed, packets there carry the real attacker address, and dropped egress attempts are visible there before the forward chain drops them.
 

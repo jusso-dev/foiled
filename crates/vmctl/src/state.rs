@@ -33,6 +33,9 @@ pub struct VmState {
     pub gateway_v4: Ipv4Addr,
     pub frontend_v4: Ipv4Addr,
     pub ports: Vec<Port>,
+    /// Its ports have been closed once, so they never open again.
+    #[serde(default)]
+    pub unpublished: bool,
 }
 
 /// Slot `n` is `10.85.1.0 + 8n`: `.1` is the host, `.2` the guest.
@@ -151,6 +154,12 @@ pub fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     f.write_all(data)
         .and_then(|()| f.sync_all())
         .and_then(|()| std::fs::rename(&tmp, path))
+        // Without this a crash can bring the old file back, and with it a
+        // generation that has already run.
+        .and_then(|()| match path.parent() {
+            Some(dir) => File::open(dir)?.sync_all(),
+            None => Ok(()),
+        })
         .context(path.display())
 }
 

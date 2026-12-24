@@ -72,7 +72,7 @@ Rules that hold for the whole host:
 | User | Type | Login | Runs | Owns or can write | Notes |
 | --- | --- | --- | --- | --- | --- |
 | Your admin account (for example `ops`) | Human | SSH key only, over the private path. `sudo` with a password. | Interactive admin | Home directory | No password SSH, no root SSH. One named account per person. |
-| `foiled-agent` | System user and group, `/usr/sbin/nologin`, home `/var/lib/foiled` | None | `foiled-hostd.service`, `foiled-capture@.service` | `/var/lib/foiled` (state, buffer, capture). Reads `/etc/foiled/hostd.toml` and its key in `/etc/foiled/tls/`. | No sudo. Not in `docker`, `kvm`, `adm` or `sudo` groups. Can start and stop only `foiled-jailer@`, `foiled-capture@` and `foiled-publish@` units, through the polkit rule below. |
+| `foiled-agent` | System user and group, `/usr/sbin/nologin`, home `/var/lib/foiled` | None | `foiled-hostd.service`, `foiled-capture@.service` | `/var/lib/foiled` (state, buffer, capture). Reads `/etc/foiled/hostd.toml`. Its key and certificate are in `/var/lib/foiled/identity/`. | No sudo. Not in `docker`, `kvm`, `adm` or `sudo` groups. Can start and stop only `foiled-jailer@`, `foiled-capture@` and `foiled-publish@` units, through the polkit rule below. |
 | `foiled-decoy` | System user and group, `/usr/sbin/nologin`, no home | None | Group for every decoy micro-VM. The jailer runs each Firecracker process as a per-VM UID from a reserved range (example: 200000 to 200999) with primary group `foiled-decoy`, so no two VMs share a UID (threat model C3). | Only its own jail directory under `/srv/jailer`, which holds its writable drive | Never used for anything outside decoys. Emulators (#30) run in micro-VMs too, so they get the same treatment. |
 | `root` | System | Console only, no SSH | systemd, nftables, the jailer before it drops privileges, `foiled-vmctl` | Everything | Used only by systemd units with fixed command lines. |
 
@@ -128,7 +128,7 @@ Put Foiled data on its own block device, split into logical volumes so a full ca
 
 | Mount | Backing | Size (for 120 GiB data disk) | Mount options | Owner and mode | Holds |
 | --- | --- | --- | --- | --- | --- |
-| `/` | System disk | 30 GiB | defaults | root | OS, `/usr/local/bin/foiled-hostd`, `/usr/local/lib/foiled/` (jailer, Firecracker, guest kernel, `foiled-vmctl`), `/etc/foiled/`, and `/srv/jailer`: approved images, VM chroots with their writable drives, and the drives of stopped guests until they are destroyed. `/srv/jailer` needs exec and device nodes, so it cannot sit on the `noexec,nodev` volumes below. Allow `disk_mib` for each running decoy. |
+| `/` | System disk | 30 GiB | defaults | root | OS, `/usr/local/bin/foiled-hostd`, `/usr/local/lib/foiled/` (jailer, Firecracker, guest kernel, `foiled-vmctl`), `/etc/foiled/`, and `/srv/jailer`: approved images, VM chroots with their writable drives, and the drives of stopped guests until they are destroyed. `/srv/jailer` needs exec and device nodes, so it cannot sit on the `noexec,nodev` volumes below. Allow `disk_mib` for each running decoy, or give it its own volume. |
 | `/var/lib/foiled` | LV `foiled/state` | 10 GiB | `nodev,nosuid,noexec` | `foiled-agent:foiled-agent 0750` | Agent state, the offline event buffer in `buffer/` (#41, #31), staged release downloads |
 | `/var/lib/foiled/guests` | LV `foiled/guests` | 55 GiB | `nodev,nosuid,noexec` | `foiled-agent:foiled-agent 0750` | `decoys/<id8>/`: the agent's record, VM spec and console log of each decoy, removed on destroy (#8). |
 | `/var/lib/foiled/capture` | LV `foiled/capture`, optionally LUKS2 | 45 GiB | `nodev,nosuid,noexec` | `foiled-agent:foiled-agent 0700` | Pcap rings, file-system diffs and quarantine staging waiting for upload to R2 (#9). Never mounted into any decoy. |
@@ -313,6 +313,7 @@ The systemd units live in `deploy/systemd/`. [ADR 0012](../adr/0012-firecracker-
 | [`foiled-jailer@.service`](../../deploy/systemd/foiled-jailer@.service) | root, then a per-VM UID in group `foiled-decoy` | Root only until the jailer drops privileges | One unit per decoy. `foiled-vmctl` checks the spec against root-owned policy, stages the image and creates the network, then becomes the jailer and Firecracker. Never restarts on its own (threat model C4). |
 | [`foiled-capture@.service`](../../deploy/systemd/foiled-capture@.service) | `foiled-agent` | `CAP_NET_RAW` | One unit per decoy. Writes the pcap ring to the capture volume. |
 | [`foiled-publish@.service`](../../deploy/systemd/foiled-publish@.service) | root | `CAP_NET_ADMIN`, `CAP_CHOWN` | One unit per healthy decoy. Opens its ports on the frontend address, and closes them when it stops or the VM ends. |
+| [`foiled-watchdog.timer`](../../deploy/systemd/foiled-watchdog.timer) | root | `CAP_NET_ADMIN` | Every 10 seconds, checks that the isolation ruleset is loaded and intact. If it is not, turns IP forwarding off and stops every decoy. |
 
 Why the agent has no capabilities: creating interfaces and editing nftables needs `CAP_NET_ADMIN`, and with that capability a compromised agent could flush the sandbox egress rules (#4). Instead `foiled-vmctl` does it as root and takes no rules, addresses or paths from the agent: the image must be approved on this host, the ports are the approved image's ports, the guest address and UID come from a slot it allocates, and it starts nothing unless the isolation ruleset is loaded and intact.
 
@@ -325,8 +326,8 @@ Files the agent needs:
 | Path | Owner and mode | Content |
 | --- | --- | --- |
 | `/etc/foiled/hostd.toml` | `root:foiled-agent 0640` | Ingest URL, host ID, R2 endpoint, buffer cap, control-plane job-signing public key. No secrets. |
-| `/etc/foiled/tls/host.key` | `foiled-agent:foiled-agent 0400` | The host's mTLS private key, generated on the host during enrolment (#31). Never copied off the host. |
-| `/etc/foiled/tls/host.crt` | `root:foiled-agent 0644` | Client certificate from the Cloudflare-managed CA. |
+| `/var/lib/foiled/identity/host.key` | `foiled-agent:foiled-agent 0600` | The host's mTLS private key, generated on the host during enrolment (#31). Never copied off the host. |
+| `/var/lib/foiled/identity/host.crt` | `foiled-agent:foiled-agent 0600` | Client certificate from the Cloudflare-managed CA. The agent replaces both files when it renews, so they cannot live in `/etc/foiled`, which only root may write. |
 | `/etc/foiled/allowlist/` | `root:foiled-agent 0750` | One file per approved guest image, written by `foiled-vmctl import`. |
 | `/etc/foiled/vmctl.toml` | `root:root 0644` | Frontend address, guest kernel digest and VM size, from [`vmctl.example.toml`](../../deploy/vmctl.example.toml). Read by root only. |
 
@@ -337,9 +338,12 @@ TLS for decoys that need a real certificate (so the decoy looks less fake) is te
 A decoy boots a read-only root image built from the OCI image its catalogue entry pins. Build it on a builder, never on the sandbox host (ADR 0004):
 
 ```sh
-rustup target add x86_64-unknown-linux-musl
-cargo build --release --locked --target x86_64-unknown-linux-musl -p foiled-guest-init -p foiled-emulators
-BIN=target/x86_64-unknown-linux-musl/release
+# The sandbox host's architecture: x86_64 or aarch64. The OCI image must be
+# built for the same one.
+TARGET=x86_64-unknown-linux-musl
+rustup target add $TARGET
+cargo build --release --locked --target $TARGET -p foiled-guest-init -p foiled-emulators
+BIN=target/$TARGET/release
 
 # A sandbox decoy, from its pinned image. The ports must match the catalogue entry.
 sudo build/rootfs/build-rootfs.sh --init $BIN/guest-init --out build/output/demo-app \
@@ -371,7 +375,7 @@ That installs the image under its own digest in `/srv/jailer/images/` and adds i
 7. Apply the sandbox network config from ADR 0003 (#4): bridge or taps, forward chain, logging resolver, egress proxy.
 8. Install the jailer, Firecracker, the guest kernel (`vmlinux`) and `foiled-vmctl` to `/usr/local/lib/foiled/` (root-owned, `0755`), and `foiled-hostd` to `/usr/local/bin/`. Check the Firecracker archive against its published SHA-256. Write `/etc/foiled/vmctl.toml`.
 9. Enrol the host (#31, host role): the agent generates its key on the host, uses the one-time enrolment token, and stores the certificate. Delete the enrolment token afterwards.
-10. Install `deploy/tmpfiles.d/foiled.conf` to `/etc/tmpfiles.d/` and run `sudo systemd-tmpfiles --create`. Install the systemd units and the polkit rule. [Approve the guest images](#guest-images). Then `sudo /usr/local/lib/foiled/foiled-vmctl check` must pass before `sudo systemctl enable --now foiled-hostd`.
+10. Install `deploy/tmpfiles.d/foiled.conf` to `/etc/tmpfiles.d/` and run `sudo systemd-tmpfiles --create`. Install the systemd units and the polkit rule. [Approve the guest images](#guest-images). Then `sudo /usr/local/lib/foiled/foiled-vmctl check` must pass before `sudo systemctl enable --now foiled-watchdog.timer foiled-hostd`.
 11. Run every check in [Verification](#verification). Only then let the console publish a decoy.
 
 ## Verification
@@ -431,7 +435,7 @@ If you use it for a lab:
 | An attacker on the host abuses evidence uploads | C18 | Upload URLs are short-lived and single-object; the host holds no R2 credentials. | #9 tests |
 | An attacker on the host forges jobs for itself | C19 | The host holds only the control plane's public verification key. It cannot sign jobs. | #41 forged-job test |
 | An attacker on the host uses it against the internet | R1, threat model breakout step 10 | Host output chain allows only Cloudflare, update endpoints, DNS and time. Compromise triggers host rebuild (#8). | Egress `curl` check |
-| A compromised agent widens sandbox egress | C9 | The agent has no `CAP_NET_ADMIN`; network rules are applied only by the root-run `foiled-vmctl` with fixed policy, and it cannot start a guest while the isolation rules are missing or changed. | `systemd-analyze security`; the unit files |
+| A compromised agent widens sandbox egress | C9 | The agent has no `CAP_NET_ADMIN`; network rules are applied only by the root-run `foiled-vmctl` with fixed policy. It starts no guest while the isolation rules are missing or changed, and the watchdog stops running ones. | `systemd-analyze security`; the unit files |
 
 ## Rotation and rebuild
 

@@ -114,7 +114,7 @@ Production shape, per [deploy/vps.md](deploy/vps.md) and [deploy/workers.md](dep
 1. Control plane on Workers: D1 and Postgres migrations applied, `JOB_SIGNING_KEY` and R2 secrets set, the console behind Cloudflare Access, the ingest hostname behind mTLS. This repository never deploys; an operator does.
 2. A clean Ubuntu LTS VPS with KVM, users and disk laid out as in the deploy guide, the [nftables ruleset](../configs/nftables/honeypot.nft) loaded, and the host agent enrolled with a client certificate.
 3. Build the demo image (ADR 0004) and push it to a registry you control. Pin the digest in the catalogue entry and in the agent's allow-list. Then build its root image and approve it on the host, as in [Guest images](deploy/vps.md#guest-images).
-4. Run `foiled-vmctl check`, then start `foiled-hostd` with `sandbox_runtime = "firecracker"`.
+4. Run `sudo /usr/local/lib/foiled/foiled-vmctl check`, then start `foiled-hostd` with `sandbox_runtime = "firecracker"`.
 5. Launch, exploit, verify egress with the ADR 0003 operator checklist, rotate and export exactly as in the lab track, using the console or the API with your token.
 
 **Try it on a throwaway machine.** [`scripts/firecracker-lab.sh`](../scripts/firecracker-lab.sh) runs steps 2 to 5 on one Linux machine with KVM, with the shipped units, polkit rule and ruleset, the mock control plane, and an attacker in its own network namespace. It changes users, units and firewall rules, so it asks for `FOILED_LAB_HOST=1`. CI runs it on every pull request.
