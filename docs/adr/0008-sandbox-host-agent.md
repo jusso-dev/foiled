@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (18 Oct 2026). Amended by [ADR 0012](0012-firecracker-runtime-as-built.md) (Firecracker runtime). Issue #41. Related: #3 and [ADR 0002](0002-sandbox-runtime.md) (runtime), #4 and [ADR 0003](0003-network-isolation.md) (network), #7 ([deploy guide](../deploy/vps.md)), #8 ([rotation](../rotation.md)), #9 and [ADR 0005](0005-capture-layer.md) (capture), #21 ([API](../api/control-plane.md)), #31 (enrolment), [ADR 0009](0009-axum-workers-and-front-end.md).
+Accepted (18 Oct 2026). Amended by [ADR 0012](0012-firecracker-runtime-as-built.md) (Firecracker runtime). Issue #41. Related: #3 and [ADR 0002](0002-sandbox-runtime.md) (runtime), #4 and [ADR 0003](0003-network-isolation.md) (network), #7 ([deploy guide](../deploy/vps.md)), #8 ([rotation](../rotation.md)), #9 and [ADR 0005](0005-capture-layer.md) (capture), #21 ([API](../api/control-plane.md)), #31 (enrolment), #40 and [ADR 0009](0009-axum-workers-and-front-end.md) (control plane).
 
 ## Context
 

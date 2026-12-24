@@ -74,6 +74,8 @@ While uploads are off or failing, files stay on the host up to a cap, and the ol
 
 **Forensic drives are not uploaded.** A whole guest drive is the most intrusive thing Foiled can hold. [Rotation](../rotation.md#forensic-snapshots) and [retention](../privacy-and-retention.md) give it a separate private bucket, 7 days, and an audited `forensics:read` scope, and the control plane has none of those yet. Until it does, drives stay on the sandbox host, readable only by `foiled-agent` and root. Nothing deletes them: an operator copies what is needed and removes the rest within the retention period.
 
+**File diffs and quarantine are not built.** [ADR 0005](0005-capture-layer.md) lists the `filesystem` and `quarantine` channels as MVP. The control plane accepts events on both, but the agent produces neither: it does not compare the writable drive with the image, and it does not extract dropped files. Until it does, a file an attacker writes is found by examining the forensic drive by hand.
+
 ### Limits
 
 The systemd unit sets memory, CPU and task limits, and the VMM stays in the unit's cgroup so that stopping the unit always reaches it. Firecracker's own rate limiters cap network and disk, and no file the VMM writes can grow past the size of its drive. Each decoy also has an event rate (2,000 at once, then 40 a second), so flooding one decoy cannot push the evidence of the others out of the buffer.

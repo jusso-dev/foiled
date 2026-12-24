@@ -381,7 +381,7 @@ That installs the image under its own digest in `/srv/jailer/images/` and adds i
 
 ## Verification
 
-Run these after bring-up and after every host change. #41 owns the automated version of the "no management port" check.
+Run these after bring-up and after every host change. The Firecracker lab in CI also fails if the agent or Firecracker listens on a port, but it cannot see your host.
 
 | Check | Command | Expected |
 | --- | --- | --- |
