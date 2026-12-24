@@ -1,0 +1,25 @@
+[package]
+name = "foiled-guest-init"
+description = "PID 1 for Foiled micro-VMs: overlays the read-only image with the writable drive and runs the image's entry point"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# An attacker who owns the guest can read this file, so nothing in the
+# binary says what it is part of (docs/fingerprint-resistance.md).
+[[bin]]
+name = "guest-init"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["fs", "mount", "process", "system"] }
+
+[lints]
+workspace = true

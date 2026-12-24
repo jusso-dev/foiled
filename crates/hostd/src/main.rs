@@ -10,84 +10,24 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use foiled_core::agent::TrustedKeys;
-use foiled_core::capture::{CaptureEvent, MAX_EVENT_BYTES};
+use foiled_core::capture::CaptureEvent;
 use foiled_hostd::agent::Agent;
 use foiled_hostd::buffer::OfflineBuffer;
 use foiled_hostd::buffer::SharedBuffer;
 use foiled_hostd::client::ControlPlane;
 use foiled_hostd::config::{HostConfig, SandboxRuntime};
 use foiled_hostd::enrol::IdentityFiles;
+use foiled_hostd::firecracker::kvm_present;
+use foiled_hostd::follow::follow;
 use foiled_hostd::gate::{JobGate, ReplayStore};
-use foiled_hostd::logcapture::line_to_event;
-use foiled_hostd::runtime::{Guest, Runtime};
+use foiled_hostd::runtime::{Feed, Guest, Runtime};
 use foiled_hostd::update;
 use std::sync::Arc;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("foiled-hostd: {msg}");
     std::process::exit(1)
-}
-
-/// Follow a Docker decoy's stdout and turn its JSON log lines into envelopes.
-fn follow_docker_logs(
-    decoy_id: String,
-    params: foiled_core::agent::DecoyParams,
-    instance: String,
-    tx: mpsc::Sender<CaptureEvent>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let child = tokio::process::Command::new("docker")
-            .args(["logs", "--follow", &instance])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn();
-        let Ok(mut child) = child else { return };
-        let Some(out) = child.stdout.take() else {
-            return;
-        };
-        let mut reader = BufReader::new(out);
-        let mut line = Vec::new();
-        while let Ok(true) = next_record(&mut reader, &mut line).await {
-            if let Ok(line) = std::str::from_utf8(&line)
-                && let Some(e) = line_to_event(&decoy_id, &params, line)
-                && tx.send(e).await.is_err()
-            {
-                break;
-            }
-        }
-    })
-}
-
-/// Consume a whole record even when its untrusted input exceeds the cap.
-async fn next_record<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    line: &mut Vec<u8>,
-) -> std::io::Result<bool> {
-    line.clear();
-    let mut oversized = false;
-    loop {
-        let bytes = reader.fill_buf().await?;
-        if bytes.is_empty() {
-            return Ok(oversized || !line.is_empty());
-        }
-        let newline = bytes.iter().position(|&b| b == b'\n');
-        let n = newline.unwrap_or(bytes.len());
-        if !oversized {
-            if line.len() + n <= MAX_EVENT_BYTES {
-                line.extend_from_slice(&bytes[..n]);
-            } else {
-                oversized = true;
-                line.clear();
-            }
-        }
-        reader.consume(n + usize::from(newline.is_some()));
-        if newline.is_some() {
-            return Ok(true);
-        }
-    }
 }
 
 fn load_config(path: &str) -> HostConfig {
@@ -179,10 +119,11 @@ async fn main() {
 
 async fn run(cfg: HostConfig) {
     // First, before touching the state directory or the network: a host
-    // configured for a runtime this build cannot drive must not start and
-    // report decoys that are not running (#91).
+    // configured for a runtime it cannot drive must not start and report
+    // decoys that are not running (#91).
+    let kvm_present = kvm_present();
     let (sandbox_runtime, runtime) =
-        foiled_hostd::runtime::from_config(&cfg).unwrap_or_else(|e| fail(e));
+        foiled_hostd::runtime::from_config(&cfg, kvm_present).unwrap_or_else(|e| fail(e));
     if sandbox_runtime == SandboxRuntime::Fake {
         eprintln!(
             "foiled-hostd: sandbox_runtime = \"fake\": dry run. Nothing runs and nothing is captured; \
@@ -217,7 +158,7 @@ async fn run(cfg: HostConfig) {
     };
     let buffer = OfflineBuffer::open(cfg.state_dir.join("buffer"), cfg.buffer_cap())
         .unwrap_or_else(|e| fail(e));
-    let docker = sandbox_runtime == SandboxRuntime::Docker;
+    let supervised = sandbox_runtime != SandboxRuntime::Fake;
     let mut agent = Agent {
         host_id: cfg.host_id.clone(),
         gate,
@@ -226,17 +167,17 @@ async fn run(cfg: HostConfig) {
         cp,
         buffer: buffer.into(),
         publicly_exposed: cfg.publicly_exposed,
-        kvm_present: std::path::Path::new("/dev/kvm").exists(),
+        kvm_present,
         state_dir: cfg.state_dir.clone(),
     };
 
     let (shutdown, stop) = tokio::sync::watch::channel(false);
-    let supervisor = if docker {
+    let supervisor = if supervised {
         let inventory = inspect_guests(agent.runtime.clone())
             .await
             .unwrap_or_else(|e| fail(e));
         // Restore containment before taking another lease. A failed stop
-        // remains visible in Docker and the supervisor retries independently.
+        // remains visible in the inventory and the supervisor retries it.
         let mut overdue = tokio::task::JoinSet::new();
         for g in inventory.iter().filter(|g| {
             g.running
@@ -273,7 +214,9 @@ async fn run(cfg: HostConfig) {
             _ = tokio::signal::ctrl_c() => break,
             _ = poll.tick() => {
                 if let Err(e) = agent.run_jobs(now_ms()).await { eprintln!("foiled-hostd: {e}"); }
-                if let Err(e) = agent.flush_batches(4).await { eprintln!("foiled-hostd: {e}"); }
+                // The API takes 120 batches a minute from one host.
+                let batches = (cfg.poll_secs as usize * 3 / 2).clamp(1, 60);
+                if let Err(e) = agent.flush_batches(batches).await { eprintln!("foiled-hostd: {e}"); }
             }
             _ = beat.tick() => {
                 if let Err(e) = agent.heartbeat(now_ms()).await { eprintln!("foiled-hostd: {e}"); }
@@ -361,25 +304,35 @@ async fn freeze_at_deadline(rt: Arc<dyn Runtime>, guest: Guest) {
     }
 }
 
-/// Read the durable Docker labels independently of job polling and ingest.
-/// Address followers and freezes by immutable CID so rotation cannot redirect
-/// an old deadline or log reader onto the successor generation.
+/// Read the runtime's durable inventory independently of job polling and
+/// ingest. Address followers and freezes by immutable instance so rotation
+/// cannot redirect an old deadline or log reader onto the successor
+/// generation.
 async fn supervise(
     rt: Arc<dyn Runtime>,
     mut guests: Vec<Guest>,
     tx: mpsc::Sender<CaptureEvent>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut followers: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut followers: HashMap<Feed, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut freezes: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     loop {
-        followers.retain(|cid, handle| {
-            let keep =
-                !handle.is_finished() && guests.iter().any(|g| g.running && &g.instance == cid);
-            if !keep {
-                handle.abort();
+        followers.retain(|feed, handle| match feed {
+            // Ends by itself once the VM is gone and its last lines are read.
+            // Remembered while the guest is listed, so it is read only once.
+            Feed::Console { .. } => {
+                !handle.is_finished() || guests.iter().any(|g| rt.feed(g).as_ref() == Some(feed))
             }
-            keep
+            Feed::Command(_) => {
+                let keep = !handle.is_finished()
+                    && guests
+                        .iter()
+                        .any(|g| g.running && rt.feed(g).as_ref() == Some(feed));
+                if !keep {
+                    handle.abort();
+                }
+                keep
+            }
         });
         freezes.retain(|cid, h| {
             let keep = !h.is_finished() && guests.iter().any(|g| g.running && &g.instance == cid);
@@ -397,14 +350,18 @@ async fn supervise(
                 let guest = guest.clone();
                 tokio::spawn(freeze_at_deadline(rt, guest))
             });
+        }
+        for guest in &guests {
+            // A stopped VM's console may still hold lines nobody has read.
+            let Some(feed) = rt
+                .feed(guest)
+                .filter(|f| guest.running || matches!(f, Feed::Console { .. }))
+            else {
+                continue;
+            };
             if let Some(p) = &guest.params {
-                followers.entry(guest.instance.clone()).or_insert_with(|| {
-                    follow_docker_logs(
-                        guest.decoy_id.clone(),
-                        p.clone(),
-                        guest.instance.clone(),
-                        tx.clone(),
-                    )
+                followers.entry(feed.clone()).or_insert_with(|| {
+                    tokio::spawn(follow(feed, guest.decoy_id.clone(), p.clone(), tx.clone()))
                 });
             }
         }
@@ -450,6 +407,7 @@ mod tests {
             decoy_id: "d1".into(),
             instance: "cid1".into(),
             running: true,
+            ready: true,
             params: Some(params),
             job_id: Some("j1".into()),
         };
@@ -457,18 +415,5 @@ mod tests {
             .await
             .unwrap();
         assert!(rt.running().is_empty());
-    }
-
-    #[tokio::test]
-    async fn oversized_line_is_discarded_without_losing_the_next_line() {
-        let mut data = vec![b'x'; MAX_EVENT_BYTES * 4];
-        data.extend_from_slice(b"\nnext\n");
-        let mut reader = BufReader::with_capacity(1024, data.as_slice());
-        let mut line = Vec::new();
-        assert!(next_record(&mut reader, &mut line).await.unwrap());
-        assert!(line.is_empty());
-        assert!(line.capacity() <= MAX_EVENT_BYTES);
-        assert!(next_record(&mut reader, &mut line).await.unwrap());
-        assert_eq!(line, b"next");
     }
 }

@@ -1,11 +1,11 @@
 # Foiled packet capture for one decoy (#9) on a research sensor (#7).
-# Instance name is the short decoy ID (at most 10 characters, matching the
-# 8-hex-char id in ADR 0003), for example foiled-capture@web01.service. It
-# captures on the host-side interface of that decoy, foil-<id>, as ADR 0003
-# (#4) defines it.
+# Instance name is the short decoy id (8 hex characters, ADR 0003), for example
+# foiled-capture@0a1b2c3d.service. It captures on the host-side interface of
+# that decoy, foil-<id>.
 #
 # Started and stopped by foiled-hostd. Stops when the decoy's VM unit stops.
-# Disk caps: 20 files of 100 MB (about 2 GB) per decoy, ring overwrite.
+# Disk caps: 20 files of 100 MB (about 2 GB) per run, ring overwrite. Each run
+# has its own file names, so a restart never overwrites an earlier ring.
 # foiled-hostd uploads closed files to R2 and deletes them locally.
 #
 # Ubuntu ships an AppArmor profile for tcpdump that limits which file names it
@@ -25,7 +25,9 @@ User=foiled-agent
 Group=foiled-agent
 UMask=0077
 ExecStartPre=/usr/bin/mkdir -p /var/lib/foiled/capture/%i
-ExecStart=/usr/bin/tcpdump -i foil-%i -n -U -C 100 -W 20 -w /var/lib/foiled/capture/%i/ring.pcap
+ExecStart=/usr/bin/tcpdump -i foil-%i -n -U -C 100 -W 20 -w /var/lib/foiled/capture/%i/ring-${INVOCATION_ID}.pcap
+# Tried a few times. If it keeps failing, the agent stops the decoy: one that is
+# not recorded is not left published.
 Restart=on-failure
 RestartSec=2s
 

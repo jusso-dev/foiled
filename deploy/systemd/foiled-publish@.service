@@ -1,0 +1,43 @@
+# Opens one healthy decoy's ports on the frontend address (#3, ADR 0003).
+#
+# foiled-hostd starts this after the decoy passes its health check and stops it
+# before anything else when the decoy is stopped, rotated or frozen. The agent
+# has no network privileges: foiled-vmctl takes the ports and the address from
+# its own root-owned state, never from the agent.
+
+[Unit]
+Description=Published ports of Foiled decoy %i
+Documentation=https://github.com/jusso-dev/foiled/blob/main/docs/deploy/vps.md
+# Bound to the VM: when it ends for any reason, the ports close.
+BindsTo=foiled-jailer@%i.service
+After=foiled-jailer@%i.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/foiled/foiled-vmctl publish %i
+ExecStop=/usr/local/lib/foiled/foiled-vmctl unpublish %i
+TimeoutStartSec=15s
+TimeoutStopSec=15s
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN
+ProtectSystem=strict
+ReadWritePaths=/run/foiled-vm
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

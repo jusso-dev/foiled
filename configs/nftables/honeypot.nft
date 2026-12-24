@@ -3,9 +3,9 @@
 # Foiled honeypot network isolation ruleset.
 #
 # Design:   docs/adr/0003-network-isolation.md (#4)
-# Owner:    the host agent, crates/hostd (#41). hostd loads this file at start,
-#           then adds and removes map/set elements as decoys are created and
-#           destroyed. Do not hand-edit elements on a live host.
+# Owner:    the operator loads this file (nftables.service). foiled-vmctl
+#           (crates/vmctl, #3) checks it before every VM starts and adds and
+#           removes published ports. Do not hand-edit elements on a live host.
 #
 # Check:    nft -c -f honeypot.nft
 # Load:     nft -f honeypot.nft
@@ -36,7 +36,7 @@
 define WAN_IF       = "eth0"
 define FRONTEND_V4  = 203.0.113.10
 
-# Fixed by the address plan. hostd checks these match its own config.
+# Fixed by the address plan (crates/vmctl/src/state.rs).
 define HONEYPOT_NET = 10.85.0.0/16
 define SVC_IF       = "foilsvc0"
 define SVC_NET      = 10.85.0.0/29
@@ -85,15 +85,12 @@ table inet foiled {
 
 	# Published ports: frontend address . port -> guest address.
 	# The guest listens on the same port number it is published on.
-	# The two elements below are the worked example in ADR 0003 (one web
-	# decoy at 10.85.1.2). hostd flushes and rebuilds both maps from its own
-	# state after loading this file.
+	# Always empty here: a port opens only once its decoy is healthy. An
+	# element in this file would expose whichever guest gets that address,
+	# before any health check. Loading the file closes every port, so stop
+	# running decoys first or rotate them afterwards.
 	map published_tcp {
 		type ipv4_addr . inet_service : ipv4_addr
-		elements = {
-			$FRONTEND_V4 . 80 : 10.85.1.2,
-			$FRONTEND_V4 . 443 : 10.85.1.2
-		}
 	}
 
 	map published_udp {

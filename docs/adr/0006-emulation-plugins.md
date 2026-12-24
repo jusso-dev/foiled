@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (18 Oct 2026). Issue #30. Related: #5 ([catalogue](../catalogue.md#decoy-kinds), `decoy_kind=emulation`), #3 and [ADR 0002](0002-sandbox-runtime.md) (supervision and isolation), #4 and [ADR 0003](0003-network-isolation.md) (deny-by-default egress), #9 and [ADR 0005](0005-capture-layer.md) (capture envelope), #32 (vulnerable-path hooks), #18 ([fingerprint resistance](../fingerprint-resistance.md)), #17 (canaries), #38 ([licence register](../compliance/licence-register.md)), [landscape reuse plan](../research/landscape.md#reuse-plan).
+Accepted (18 Oct 2026). Emulators and modules run in Firecracker micro-VMs rather than as host processes or containers ([ADR 0012](0012-firecracker-runtime-as-built.md)). Issue #30. Related: #5 ([catalogue](../catalogue.md#decoy-kinds), `decoy_kind=emulation`), #3 and [ADR 0002](0002-sandbox-runtime.md) (supervision and isolation), #4 and [ADR 0003](0003-network-isolation.md) (deny-by-default egress), #9 and [ADR 0005](0005-capture-layer.md) (capture envelope), #32 (vulnerable-path hooks), #18 ([fingerprint resistance](../fingerprint-resistance.md)), #17 (canaries), #38 ([licence register](../compliance/licence-register.md)), [landscape reuse plan](../research/landscape.md#reuse-plan).
 
 ## Context
 

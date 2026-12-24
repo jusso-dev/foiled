@@ -3,8 +3,8 @@
 #
 # The agent dials out to the control plane over HTTPS with an mTLS client
 # certificate. It never listens on a TCP or UDP port. It starts and stops
-# foiled-jailer@ and foiled-capture@ units over D-Bus, allowed by the polkit
-# rule in docs/deploy/vps.md, and holds no other privilege.
+# foiled-jailer@, foiled-capture@ and foiled-publish@ units over D-Bus, allowed
+# by deploy/polkit/50-foiled-hostd.rules, and holds no other privilege.
 
 [Unit]
 Description=Foiled sandbox host agent
@@ -24,8 +24,9 @@ UMask=0077
 
 # Writable paths. Everything else is read-only (ProtectSystem=strict).
 # /var/lib/foiled holds state, the offline buffer, guest job specs and the
-# capture volume. The agent never writes to /etc, /usr or /srv/jailer.
-ReadWritePaths=/var/lib/foiled
+# capture volume. Under evidence/ the agent owns only the directories handed to
+# it, one per stopped generation. It never writes to /etc, /usr or a jail.
+ReadWritePaths=/var/lib/foiled -/srv/jailer/evidence
 RuntimeDirectory=foiled-hostd
 RuntimeDirectoryMode=0750
 
@@ -33,12 +34,8 @@ RuntimeDirectoryMode=0750
 NoNewPrivileges=yes
 # No capabilities at all. CAP_NET_ADMIN would be needed to create taps and edit
 # nftables, but it would also let a compromised agent flush the sandbox egress
-# rules (#4). Network setup runs instead in the root-run foiled-vmctl step of
-# each foiled-jailer@ unit, which applies only fixed, validated policy.
-# If ADR 0008 (#41) moves network setup into the agent, replace the two empty
-# lines below with:
-#   CapabilityBoundingSet=CAP_NET_ADMIN
-#   AmbientCapabilities=CAP_NET_ADMIN
+# rules (#4). Network setup runs instead in foiled-vmctl, as root, in the
+# foiled-jailer@ and foiled-publish@ units, which apply only fixed policy.
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictSUIDSGID=yes
@@ -49,7 +46,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 # The agent does not need /dev/kvm; the jailer does. KVM presence for the
-# heartbeat is read from /sys/module (kvm_intel or kvm_amd).
+# heartbeat is read from /sys/class/misc/kvm.
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

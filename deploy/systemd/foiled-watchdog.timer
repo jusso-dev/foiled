@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the Foiled isolation ruleset every 10 seconds
+
+[Timer]
+OnActiveSec=0
+OnUnitActiveSec=10s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

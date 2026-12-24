@@ -1,31 +1,38 @@
 //! The decoy runtime interface (ADR 0002). Only the host agent calls it,
-//! never anything on the network. Firecracker, module containers and
-//! emulator supervision implement it on real hosts; [`FakeRuntime`] records
+//! never anything on the network. [`FirecrackerRuntime`] implements it on
+//! real hosts, [`DockerRuntime`] in a local lab, and [`FakeRuntime`] records
 //! calls for tests and dry runs (`sandbox_runtime = "fake"`).
-//!
-//! Today only the Docker lab runtime and the fake are built in. Firecracker
-//! is tracked in #3; [`from_config`] refuses it instead of substituting
-//! another runtime (#91).
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use foiled_core::agent::{DeadlineStop, DecoyParams, FailureCode, SandboxRuntime};
 
 use crate::config::{ConfigError, HostConfig};
 use crate::docker::DockerRuntime;
+use crate::firecracker::FirecrackerRuntime;
 
 /// Build the runtime `cfg` names. Never substitutes one runtime for another:
-/// a runtime that is not built in is an error, and the agent exits.
-pub fn from_config(cfg: &HostConfig) -> Result<(SandboxRuntime, Arc<dyn Runtime>), ConfigError> {
-    let kind = cfg.runtime()?;
-    let runtime: Arc<dyn Runtime> = match kind {
+/// a host that cannot run what it is configured for is an error, and the
+/// agent exits rather than report decoys that do not run (#91).
+pub fn from_config(
+    cfg: &HostConfig,
+    kvm_present: bool,
+) -> Result<(SandboxRuntime, Arc<dyn Runtime>), ConfigError> {
+    let runtime: Arc<dyn Runtime> = match cfg.sandbox_runtime {
         SandboxRuntime::Docker => {
             Arc::new(DockerRuntime::new(cfg.docker.clone(), cfg.host_id.clone()))
         }
         SandboxRuntime::Fake => Arc::new(FakeRuntime::default()),
-        SandboxRuntime::Firecracker => return Err(ConfigError::RuntimeNotBuiltIn(kind)),
+        SandboxRuntime::Firecracker if !kvm_present => return Err(ConfigError::NoKvm),
+        SandboxRuntime::Firecracker => Arc::new(FirecrackerRuntime::new(
+            cfg.firecracker.clone(),
+            cfg.host_id.clone(),
+            &cfg.state_dir,
+        )),
     };
-    Ok((kind, runtime))
+    Ok((cfg.sandbox_runtime, runtime))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,8 +92,67 @@ pub struct Guest {
     pub decoy_id: String,
     pub instance: String,
     pub running: bool,
+    /// Started in full: healthy once, and open to attackers. A guest can run
+    /// without this when the agent died part way through a start.
+    pub ready: bool,
     pub params: Option<DecoyParams>,
     pub job_id: Option<String>,
+}
+
+/// Where a guest's log lines come from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Feed {
+    /// The stdout of a command that follows the log.
+    Command(Vec<String>),
+    /// A serial console file. It is complete once `live` no longer exists.
+    Console { path: PathBuf, live: PathBuf },
+}
+
+/// Guests found stopped past their deadline, and whether the control plane
+/// has been told. The runtime's own inventory survives a restart; this only
+/// tracks what this process has reported.
+#[derive(Default)]
+pub struct DeadlineLog(Mutex<BTreeMap<(String, u32), bool>>);
+
+impl DeadlineLog {
+    pub fn observe(&self, guests: &[Guest], now: i64) {
+        let mut known = self.0.lock().unwrap();
+        let mut seen = BTreeMap::new();
+        for g in guests {
+            if !g.running
+                && let Some(p) = &g.params
+                && p.hard_deadline <= now
+            {
+                let key = (g.decoy_id.clone(), p.generation);
+                let sent = known.get(&key).copied().unwrap_or(false);
+                seen.insert(key, sent);
+            }
+        }
+        *known = seen;
+    }
+
+    pub fn pending(&self) -> Vec<DeadlineStop> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, sent)| !**sent)
+            .take(100)
+            .map(|((id, generation), _)| DeadlineStop {
+                decoy_id: id.clone(),
+                generation: *generation,
+            })
+            .collect()
+    }
+
+    pub fn acknowledge(&self, stops: &[DeadlineStop]) {
+        let mut known = self.0.lock().unwrap();
+        for stop in stops {
+            if let Some(sent) = known.get_mut(&(stop.decoy_id.clone(), stop.generation)) {
+                *sent = true;
+            }
+        }
+    }
 }
 
 /// Blocking interface; the agent runs it on a blocking thread.
@@ -120,7 +186,12 @@ pub trait Runtime: Send + Sync {
     fn guests(&self) -> RtResult<Vec<Guest>> {
         Ok(Vec::new())
     }
-    /// Stop exactly the observed incarnation (a Docker CID, never a reused name).
+    /// The guest's log, when this runtime has one to follow.
+    fn feed(&self, _guest: &Guest) -> Option<Feed> {
+        None
+    }
+    /// Stop exactly the observed incarnation (a Docker CID or a systemd
+    /// invocation, never a reused name).
     fn freeze(&self, guest: &Guest) -> RtResult<()> {
         self.stop(&guest.decoy_id)
     }
@@ -246,25 +317,22 @@ id = "k1"
 public_key = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 "#;
 
-    fn build(runtime: &str) -> Result<SandboxRuntime, ConfigError> {
+    fn build(runtime: &str, kvm: bool) -> Result<SandboxRuntime, ConfigError> {
         let cfg = HostConfig::parse(&format!("sandbox_runtime = \"{runtime}\"\n{LAB}"))?;
-        from_config(&cfg).map(|(kind, _)| kind)
+        from_config(&cfg, kvm).map(|(kind, _)| kind)
     }
 
     #[test]
     fn startup_builds_only_the_runtime_that_was_named() {
-        assert_eq!(build("docker"), Ok(SandboxRuntime::Docker));
-        assert_eq!(build("fake"), Ok(SandboxRuntime::Fake));
-        assert_eq!(
-            build("firecracker"),
-            Err(ConfigError::RuntimeNotBuiltIn(SandboxRuntime::Firecracker))
-        );
-        // No runtime named: the Firecracker default, which is refused rather
-        // than quietly replaced by the recording runtime.
+        for kvm in [true, false] {
+            assert_eq!(build("docker", kvm), Ok(SandboxRuntime::Docker));
+            assert_eq!(build("fake", kvm), Ok(SandboxRuntime::Fake));
+        }
+        assert_eq!(build("firecracker", true), Ok(SandboxRuntime::Firecracker));
+        // Without KVM the agent stops. It never quietly runs something else,
+        // whether Firecracker was named or is only the default.
+        assert_eq!(build("firecracker", false), Err(ConfigError::NoKvm));
         let cfg = HostConfig::parse(LAB).unwrap();
-        assert!(matches!(
-            from_config(&cfg),
-            Err(ConfigError::RuntimeNotBuiltIn(SandboxRuntime::Firecracker))
-        ));
+        assert!(matches!(from_config(&cfg, false), Err(ConfigError::NoKvm)));
     }
 }

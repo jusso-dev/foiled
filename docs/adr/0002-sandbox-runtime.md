@@ -6,7 +6,7 @@
 
 ## Status
 
-Accepted (18 Oct 2026).
+Accepted (18 Oct 2026). Amended by [ADR 0012](0012-firecracker-runtime-as-built.md), which records what was built and where it differs: emulators and modules also run in micro-VMs, stop kills instead of pausing, there is no API socket, no memory snapshot and no baseline restore, and limits come from systemd rather than the jailer.
 
 This ADR decides how decoys run on a sandbox host: which isolation each kind of decoy gets, how the host agent supervises them, and the one `Runtime` interface that covers both `decoy_kind` values. Network plumbing is in [ADR 0003](0003-network-isolation.md). The rotation sequence and its rules are in [rotation.md](../rotation.md). The host agent's job protocol belongs to ADR 0008 (#41, `docs/adr/0008-sandbox-host-agent.md`), and the emulator plug-in interface to [ADR 0006](0006-emulation-plugins.md) (#30).
 

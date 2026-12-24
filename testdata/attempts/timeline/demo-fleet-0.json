@@ -47,7 +47,7 @@
     "filter": "host 198.51.100.23",
     "from_ms": 1792285318000,
     "to_ms": 1792285328000,
-    "host_glob": "dcy-demo-1/ring.pcap*",
+    "host_glob": "dcy-demo/ring-*.pcap*",
     "r2_prefix": "t1/dcy-demo-1/_/network/",
     "output_path": "attempts/att_e577d0c8f6797007085f6c23/attempt.pcap"
   },

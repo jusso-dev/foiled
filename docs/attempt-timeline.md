@@ -72,7 +72,7 @@ Paths, commands, headers and file names in summaries are attacker-controlled. Su
 
 ## Pcap extract
 
-Each decoy has a tcpdump ring on the host side of its tap: 20 files of 100 MB in `/var/lib/foiled/capture/<decoy-id>/ring.pcapNN`, written by [`foiled-capture@.service`](../deploy/systemd/foiled-capture@.service) ([vps.md](deploy/vps.md#pcap-disk-caps)). `foiled-hostd` uploads closed files to R2 and deletes the local copy (#9), under the [ADR 0005](adr/0005-capture-layer.md#payload_ref-and-the-r2-key-layout) key layout with `_` for the attempt, because one ring file spans many attempts.
+Each decoy has a tcpdump ring on the host side of its tap: 20 files of 100 MB per run in `/var/lib/foiled/capture/<id8>/ring-<run>.pcapNN` (`<id8>` is the first 8 characters of the decoy id), written by [`foiled-capture@.service`](../deploy/systemd/foiled-capture@.service) ([vps.md](deploy/vps.md#pcap-disk-caps)). `foiled-hostd` uploads closed files to R2 and deletes the local copy (#9), under the [ADR 0005](adr/0005-capture-layer.md#payload_ref-and-the-r2-key-layout) key layout with `_` for the attempt, because one ring file spans many attempts.
 
 The `pcap` block gives everything needed to cut one attempt out of that:
 
@@ -80,7 +80,7 @@ The `pcap` block gives everything needed to cut one attempt out of that:
 | --- | --- | --- |
 | `filter` | `host 203.0.113.7 or host 192.0.2.80` | BPF filter: the source plus the guest's egress and DNS destinations (at most 16), so second-stage fetches stay in the slice. Built only when `src` parses as an IP address; otherwise empty, with a note. |
 | `from_ms`, `to_ms` | | The attempt's window padded by 5 seconds on each side. |
-| `host_glob` | `dcy-demo-1/ring.pcap*` | Ring files still on the host, relative to `/var/lib/foiled/capture`. |
+| `host_glob` | `dcy-demo/ring-*.pcap*` | Ring files still on the host, relative to `/var/lib/foiled/capture`. |
 | `r2_prefix` | `t1/dcy-demo-1/_/network/` | Where uploaded ring files are in the evidence bucket. |
 | `output_path` | `attempts/att_.../attempt.pcap` | Where to write the slice, relative to your working directory. |
 

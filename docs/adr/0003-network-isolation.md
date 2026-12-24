@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 17 October 2026. Tracks #4.
+Proposed, 17 October 2026. Tracks #4. Amended by [ADR 0012](0012-firecracker-runtime-as-built.md): the root helper `foiled-vmctl` applies the per-decoy network rules, not the host agent, and a Firecracker guest's tap sits in its own namespace behind a veth pair.
 
 Related: #2 (threat model), #3 (sandbox runtime, ADR 0002), #7 (deployment modes), #8 (rotation), #9 (capture layer), #30 (emulation plug-ins), #40 (Axum on Workers, ADR 0009), #41 (sandbox host agent, ADR 0008).
 
@@ -145,7 +145,7 @@ The agent applies each job's network changes as one atomic nftables transaction 
 | `decoy.rotate` (#8) | Freeze networking (remove published elements, flush conntrack), flush capture, destroy, create the replacement in a new slot, re-add published elements to the new guest. |
 | `decoy.destroy` | Remove published elements; flush conntrack; stop the guest; delete the namespace, veth, tap or bridge; remove `/etc/netns/foiled-<id8>`; release the slot after the cool-down. |
 | `host.drain` | Remove every published element first, then stop decoys. |
-| Watchdog (every 10 s) | Check the table is present and the forward policy is drop. If not, set `net.ipv4.ip_forward=0`, stop publishing and report it in the heartbeat. |
+| Watchdog (every 10 s, `foiled-watchdog.timer`) | Check the ruleset as at each VM start. If it is missing or changed, set `net.ipv4.ip_forward=0` and stop every decoy. The heartbeat then shows none running. |
 
 The capture layer (#9) attaches to the host-side `foil-*` interface. Because inbound traffic is not source-NATed, packets there carry the real attacker address, and dropped egress attempts are visible there before the forward chain drops them.
 
@@ -224,7 +224,11 @@ systemctl enable nftables
 sysctl -w net.ipv4.ip_forward=1
 ```
 
-The shipped file already contains the two `published_tcp` elements for this example (`203.0.113.10 . 80` and `. 443` to `10.85.1.2`).
+The shipped file publishes nothing. In production `foiled-vmctl` opens a decoy's ports once it is healthy. For this example, add them by hand:
+
+```sh
+nft add element inet foiled published_tcp '{ 203.0.113.10 . 80 : 10.85.1.2, 203.0.113.10 . 443 : 10.85.1.2 }'
+```
 
 **3. Egress services namespace**
 

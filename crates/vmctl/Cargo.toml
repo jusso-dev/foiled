@@ -1,0 +1,25 @@
+[package]
+name = "foiled-vmctl"
+description = "Foiled root helper: validates one micro-VM against fixed host policy, wires its network and runs it under the Firecracker jailer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Runs as root, so it stays small: no async runtime, no network client, no
+# dependency on the host agent or the control plane types.
+[dependencies]
+hex = "0.4"
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+toml = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -718,12 +718,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "foiled-guest-init"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "foiled-hostd"
 version = "0.1.0"
 dependencies = [
  "axum",
  "foiled-api",
  "foiled-core",
+ "foiled-vmctl",
  "fs4",
  "hex",
  "rcgen",
@@ -771,6 +781,19 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-postgres",
+]
+
+[[package]]
+name = "foiled-vmctl"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]

@@ -20,6 +20,8 @@ pub mod docker;
 pub mod egress;
 pub mod enrol;
 pub mod executor;
+pub mod firecracker;
+pub mod follow;
 pub mod gate;
 pub mod logcapture;
 pub mod runtime;
