@@ -6,8 +6,8 @@
   "scripts": {
     "dev": "react-router dev",
     "build": "react-router build",
-    "cf-typegen": "wrangler types",
-    "typecheck": "wrangler types && react-router typegen && tsc -b",
+    "cf-typegen": "cf workers types",
+    "typecheck": "react-router typegen && tsc -b",
     "lint": "biome check .",
     "test": "vitest run"
   },
@@ -22,11 +22,12 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
-    "@cloudflare/vite-plugin": "^1.70.2",
+    "@cloudflare/vite-plugin": "^2.2.0",
     "@react-router/dev": "^8.5.5",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
+    "cf": "^1.4.0",
     "typescript": "^7.1.2",
     "vite": "^8.4.4",
     "vitest": "^5.1.2",

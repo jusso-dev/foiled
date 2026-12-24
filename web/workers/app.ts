@@ -35,7 +35,7 @@ export default {
       const decision = publicDecision(pathname, search);
       if (decision.action === "not-found") return publicNotFound();
       // Per-client limit on anything that renders or calls the API. The
-      // binding only exists on the public Worker (wrangler.jsonc env.public).
+      // binding only exists on the public Worker (cloudflare.config.ts, mode `public`).
       if (await isRateLimited(env.PUBLIC_RATE_LIMIT, rateLimitKey(request))) {
         return publicRateLimited();
       }

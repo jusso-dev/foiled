@@ -1,5 +1,5 @@
-// Console settings that are not in wrangler.jsonc. Set them with
-// `wrangler secret put` or in `.dev.vars` for local development
+// Console settings that are not in cloudflare.config.ts. Set them with
+// `wrangler secret put --name foiled-web` or in `.dev.vars` for local development
 // (docs/ui/console.md). Merged into the generated `Env`.
 interface Env {
   /** At least 32 characters. Encrypts the session cookie. Sign-in is refused without it. */
