@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 foiled-core = { path = "../core" }
+foiled-vmctl = { path = "../vmctl" }
 fs4 = "1.1"
 hex = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

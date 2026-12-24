@@ -300,6 +300,8 @@ pub fn build_timeline(attempt: &Attempt, events: &[CaptureEvent]) -> Timeline {
         ));
     }
 
+    // Host directories are keyed by the first 8 characters of the id (ADR 0003).
+    let short: String = attempt.decoy_id.chars().take(8).collect();
     Timeline {
         attempt_id: attempt.attempt_id.clone(),
         decoy_id: attempt.decoy_id.clone(),
@@ -315,7 +317,7 @@ pub fn build_timeline(attempt: &Attempt, events: &[CaptureEvent]) -> Timeline {
             filter,
             from_ms: attempt.first_seen - PCAP_PAD_MS,
             to_ms: attempt.last_seen + PCAP_PAD_MS,
-            host_glob: format!("{}/ring.pcap*", attempt.decoy_id),
+            host_glob: format!("{short}/ring-*.pcap*"),
             r2_prefix: format!("{}/{}/_/network/", attempt.tenant_id, attempt.decoy_id),
             output_path: format!("attempts/{}/attempt.pcap", attempt.attempt_id),
         },
@@ -482,7 +484,7 @@ mod tests {
         let t = build_timeline(&attempt, &events);
         assert_eq!(t.pcap.filter, "host 203.0.113.7 or host 10.85.1.2");
         assert_eq!(t.pcap.from_ms, 1_000 - PCAP_PAD_MS);
-        assert_eq!(t.pcap.host_glob, "d1/ring.pcap*");
+        assert_eq!(t.pcap.host_glob, "d1/ring-*.pcap*");
         assert_eq!(t.pcap.r2_prefix, "t1/d1/_/network/");
         let text = render_text(&t);
         assert!(text.contains("state -> exploit (matcher)"), "{text}");

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (18 Oct 2026). Issue #41. Related: #3 and [ADR 0002](0002-sandbox-runtime.md) (runtime), #4 and [ADR 0003](0003-network-isolation.md) (network), #7 ([deploy guide](../deploy/vps.md)), #8 ([rotation](../rotation.md)), #9 and [ADR 0005](0005-capture-layer.md) (capture), #21 ([API](../api/control-plane.md)), #31 (enrolment), [ADR 0009](0009-axum-workers-and-front-end.md).
+Accepted (18 Oct 2026). Amended by [ADR 0012](0012-firecracker-runtime-as-built.md) (Firecracker runtime). Issue #41. Related: #3 and [ADR 0002](0002-sandbox-runtime.md) (runtime), #4 and [ADR 0003](0003-network-isolation.md) (network), #7 ([deploy guide](../deploy/vps.md)), #8 ([rotation](../rotation.md)), #9 and [ADR 0005](0005-capture-layer.md) (capture), #21 ([API](../api/control-plane.md)), #31 (enrolment), [ADR 0009](0009-axum-workers-and-front-end.md).
 
 ## Context
 
@@ -67,10 +67,10 @@ Only from signed releases, using the rules in [ADR 0007](0007-edge-ingest.md) (#
 
 ### Least privilege
 
-- `foiled-agent` runs with no capabilities. Network setup for each decoy (ADR 0003) is done by the `foiled-jailer@` unit's root `ExecStartPre` step, which only applies fixed, validated policy; the agent starts and stops those units through a polkit rule that allows nothing else ([deploy guide](../deploy/vps.md)).
+- `foiled-agent` runs with no capabilities. Network setup for each decoy (ADR 0003) is done as root by `foiled-vmctl` in the `foiled-jailer@` and `foiled-publish@` units, which only apply fixed policy from root-owned files ([ADR 0012](0012-firecracker-runtime-as-built.md)); the agent starts and stops those units through a polkit rule that allows nothing else ([deploy guide](../deploy/vps.md)).
 - The agent never holds database credentials, Cloudflare API tokens or R2 keys. Its certificate is the only credential on the host.
 - `publicly_exposed` defaults to true, and the agent refuses to start with the Docker runtime or the `fake` dry-run runtime on a public host.
-- The agent refuses to start with a `sandbox_runtime` that is not built in (Firecracker until #3 lands) instead of substituting another runtime (#91). It reports the runtime it drives in every heartbeat; decoys built on `fake` are marked `dry_run` by the control plane.
+- The agent refuses to start with a `sandbox_runtime` the host cannot run (Firecracker without KVM) instead of substituting another runtime (#91). It reports the runtime it drives in every heartbeat; decoys built on `fake` are marked `dry_run` by the control plane.
 
 ### How "no management port" is checked
 
@@ -86,7 +86,7 @@ Lease and acknowledge jobs placed on that host, send heartbeats as that host, se
 ## Consequences
 
 - Hosts are cattle: a compromised host is revoked, rebuilt and re-enrolled, with no shared secret to rotate elsewhere.
-- The MVP binary uses a recording runtime: the Firecracker and module drivers that implement the `Runtime` trait on a real KVM host are follow-up work under #3, and cannot be tested in this repository's CI. Everything above the trait (gate, executor, protocol, buffer, client) is real and tested.
+- The Firecracker runtime behind the `Runtime` trait is tested end to end in CI on a runner with KVM (`scripts/firecracker-lab.sh`), and the Docker lab runtime in `scripts/mvp-lab.sh`. The unit tests use a recording runtime.
 - Polling adds up to one poll interval of latency to operator actions.
 
 ## Alternatives considered

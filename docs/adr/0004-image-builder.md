@@ -22,7 +22,7 @@ Accepted (18 Oct 2026). Issue #6. Related: #5 (catalogue), #3 and [ADR 0002](000
   truncate -s 1G rootfs.ext4 && mkfs.ext4 -F -d rootfs rootfs.ext4
   ```
 
-  The ext4 image is recorded with its own SHA-256 next to the OCI digest. A dedicated script lands with the Firecracker runtime work (#3, #41).
+  The ext4 image is recorded with its own SHA-256 next to the OCI digest. [`build/rootfs/build-rootfs.sh`](../../build/rootfs/build-rootfs.sh) does this, adds the guest init and writes the allow-list entry ([ADR 0012](0012-firecracker-runtime-as-built.md)).
 
 ### Recipe layout
 
@@ -76,7 +76,6 @@ A recipe may only use upstream software and base images whose licences allow red
 ### Follow-ups
 
 - Image signing with Sigstore cosign and verification on the host before start.
-- Automated rootfs export for Firecracker.
 - A scheduled rebuild is out of scope for now (costly, #19).
 
 ## Consequences

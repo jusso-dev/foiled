@@ -18,6 +18,7 @@ Placeholders used below: `203.0.113.10` is the host's primary public IP, `203.0.
 - [Host firewall](#host-firewall)
 - [Private management path](#private-management-path)
 - [Services](#services)
+- [Guest images](#guest-images)
 - [Bring-up checklist](#bring-up-checklist)
 - [Verification](#verification)
 - [Docker fallback (not for public exposure)](#docker-fallback-not-for-public-exposure)
@@ -42,7 +43,7 @@ Read the operator responsibilities checklist in [threat model](../threat-model.m
 ```mermaid
 flowchart LR
   attacker[Internet attacker] -- decoy ports only --> fe["Decoy frontend IP<br/>203.0.113.20 (DNAT)"]
-  fe --> vm1["Decoy micro-VM<br/>foil-web01 tap, 10.85.1.2"]
+  fe --> vm1["Decoy micro-VM<br/>foil-0a1b2c3d, 10.85.1.2"]
   vm1 -- DNS and allow-listed HTTP only --> svc["Logging resolver and egress proxy<br/>on the sandbox side (#4)"]
   subgraph host[Sandbox host]
     hostd["foiled-hostd<br/>user foiled-agent<br/>no listening port"]
@@ -71,8 +72,8 @@ Rules that hold for the whole host:
 | User | Type | Login | Runs | Owns or can write | Notes |
 | --- | --- | --- | --- | --- | --- |
 | Your admin account (for example `ops`) | Human | SSH key only, over the private path. `sudo` with a password. | Interactive admin | Home directory | No password SSH, no root SSH. One named account per person. |
-| `foiled-agent` | System user and group, `/usr/sbin/nologin`, home `/var/lib/foiled` | None | `foiled-hostd.service`, `foiled-capture@.service` | `/var/lib/foiled` (state, buffer, capture). Reads `/etc/foiled/hostd.toml` and its key in `/etc/foiled/tls/`. | No sudo. Not in `docker`, `kvm`, `adm` or `sudo` groups. Can start and stop only `foiled-jailer@` and `foiled-capture@` units, through the polkit rule below. |
-| `foiled-decoy` | System user and group, `/usr/sbin/nologin`, no home | None | Group for every decoy micro-VM. The jailer runs each Firecracker process as a per-VM UID from a reserved range (example: 200000 to 200999) with primary group `foiled-decoy`, so no two VMs share a UID (threat model C3). | Only its own jail directory under `/srv/jailer` and its own writable guest overlay under `/var/lib/foiled/guests/decoys/<id>/` | Never used for anything outside decoys. Emulation module containers (#30) also run as `foiled-decoy` (rootless) if #3 picks that path. |
+| `foiled-agent` | System user and group, `/usr/sbin/nologin`, home `/var/lib/foiled` | None | `foiled-hostd.service`, `foiled-capture@.service` | `/var/lib/foiled` (state, buffer, capture). Reads `/etc/foiled/hostd.toml` and its key in `/etc/foiled/tls/`. | No sudo. Not in `docker`, `kvm`, `adm` or `sudo` groups. Can start and stop only `foiled-jailer@`, `foiled-capture@` and `foiled-publish@` units, through the polkit rule below. |
+| `foiled-decoy` | System user and group, `/usr/sbin/nologin`, no home | None | Group for every decoy micro-VM. The jailer runs each Firecracker process as a per-VM UID from a reserved range (example: 200000 to 200999) with primary group `foiled-decoy`, so no two VMs share a UID (threat model C3). | Only its own jail directory under `/srv/jailer`, which holds its writable drive | Never used for anything outside decoys. Emulators (#30) run in micro-VMs too, so they get the same treatment. |
 | `root` | System | Console only, no SSH | systemd, nftables, the jailer before it drops privileges, `foiled-vmctl` | Everything | Used only by systemd units with fixed command lines. |
 
 Create the service accounts:
@@ -127,9 +128,9 @@ Put Foiled data on its own block device, split into logical volumes so a full ca
 
 | Mount | Backing | Size (for 120 GiB data disk) | Mount options | Owner and mode | Holds |
 | --- | --- | --- | --- | --- | --- |
-| `/` | System disk | 30 GiB | defaults | root | OS, `/usr/local/bin/foiled-hostd`, `/usr/local/lib/foiled/` (jailer, Firecracker, helpers), `/srv/jailer` (VM chroots, needs exec), `/etc/foiled/` |
+| `/` | System disk | 30 GiB | defaults | root | OS, `/usr/local/bin/foiled-hostd`, `/usr/local/lib/foiled/` (jailer, Firecracker, guest kernel, `foiled-vmctl`), `/etc/foiled/`, and `/srv/jailer`: approved images, VM chroots with their writable drives, and the drives of stopped guests until they are destroyed. `/srv/jailer` needs exec and device nodes, so it cannot sit on the `noexec,nodev` volumes below. Allow `disk_mib` for each running decoy. |
 | `/var/lib/foiled` | LV `foiled/state` | 10 GiB | `nodev,nosuid,noexec` | `foiled-agent:foiled-agent 0750` | Agent state, the offline event buffer in `buffer/` (#41, #31), staged release downloads |
-| `/var/lib/foiled/guests` | LV `foiled/guests` | 55 GiB | `nodev,nosuid,noexec` | `foiled-agent:foiled-decoy 0750` | `images/`: catalogue images by digest, read-only to decoys (#5, #6). `decoys/<id>/`: per-decoy writable overlays, wiped on rotation and never reused (#8). |
+| `/var/lib/foiled/guests` | LV `foiled/guests` | 55 GiB | `nodev,nosuid,noexec` | `foiled-agent:foiled-agent 0750` | `decoys/<id8>/`: the agent's record, VM spec and console log of each decoy, removed on destroy (#8). |
 | `/var/lib/foiled/capture` | LV `foiled/capture`, optionally LUKS2 | 45 GiB | `nodev,nosuid,noexec` | `foiled-agent:foiled-agent 0700` | Pcap rings, file-system diffs and quarantine staging waiting for upload to R2 (#9). Never mounted into any decoy. |
 | `/var/log/journal` | System disk | capped at 2 GiB | | root | journald, with `SystemMaxUse=2G` in `/etc/systemd/journald.conf` |
 
@@ -245,6 +246,9 @@ table inet foiled_host {
     # DNS and DNS over TLS to the pinned resolvers only.
     ip daddr @resolvers_v4 udp dport 53 accept
     ip daddr @resolvers_v4 tcp dport { 53, 853 } accept
+    # Health probes from the agent to its own decoys. Decoys cannot answer
+    # with anything but replies (honeypot.nft, input chain).
+    oifname "foil-*" ip daddr 10.85.0.0/16 meta skuid "foiled-agent" tcp flags & (syn | ack) == syn accept
     # Time.
     ip daddr @cloudflare_v4 udp dport 123 accept
     # Ingest hostname and R2: Cloudflare ranges, HTTPS only.
@@ -301,34 +305,20 @@ The provider's out-of-band console stays the break-glass path. Protect the provi
 
 ## Services
 
-Suggested systemd units live in `deploy/systemd/`. They describe the intended privilege split; the binaries they call are built in #41, #3 and #4.
+The systemd units live in `deploy/systemd/`. [ADR 0012](../adr/0012-firecracker-runtime-as-built.md) explains the privilege split. `<id8>` is the first 8 characters of the decoy id.
 
 | Unit | Runs as | Capabilities | Does |
 | --- | --- | --- | --- |
-| [`foiled-hostd.service`](../../deploy/systemd/foiled-hostd.service) | `foiled-agent` | None | The agent. Leases jobs, verifies signatures, digests and expiry, writes per-decoy job specs and `jailer.env` under `/var/lib/foiled/guests/decoys/<id>/`, starts and stops the units below, uploads evidence, sends heartbeats. |
-| [`foiled-jailer@.service`](../../deploy/systemd/foiled-jailer@.service) | root, then a per-VM UID in group `foiled-decoy` | Root only until the jailer drops privileges | One unit per decoy. `foiled-vmctl` validates the job spec against fixed policy, stages the image, creates the netns, tap and DNAT. The jailer then runs Firecracker. Never restarts on its own (threat model C4). |
-| [`foiled-capture@.service`](../../deploy/systemd/foiled-capture@.service) | `foiled-agent` | `CAP_NET_RAW` | One unit per decoy tap. Writes the pcap ring to the capture volume. |
+| [`foiled-hostd.service`](../../deploy/systemd/foiled-hostd.service) | `foiled-agent` | None | The agent. Leases jobs, verifies signatures, digests and expiry, writes each decoy's VM spec under `/var/lib/foiled/guests/decoys/<id8>/`, starts and stops the units below, checks that decoys answer, reads their logs, sends heartbeats. |
+| [`foiled-jailer@.service`](../../deploy/systemd/foiled-jailer@.service) | root, then a per-VM UID in group `foiled-decoy` | Root only until the jailer drops privileges | One unit per decoy. `foiled-vmctl` checks the spec against root-owned policy, stages the image and creates the network, then becomes the jailer and Firecracker. Never restarts on its own (threat model C4). |
+| [`foiled-capture@.service`](../../deploy/systemd/foiled-capture@.service) | `foiled-agent` | `CAP_NET_RAW` | One unit per decoy. Writes the pcap ring to the capture volume. |
+| [`foiled-publish@.service`](../../deploy/systemd/foiled-publish@.service) | root | `CAP_NET_ADMIN`, `CAP_CHOWN` | One unit per healthy decoy. Opens its ports on the frontend address, and closes them when it stops or the VM ends. |
 
-Why the agent has no capabilities: creating taps and editing nftables needs `CAP_NET_ADMIN`, and with that capability a compromised agent could flush the sandbox egress rules (#4). Instead, network setup happens in the root-run `foiled-vmctl` step of each `foiled-jailer@` unit, which takes no free-form rules: guest addresses must fall inside `10.85.0.0/16`, published ports must come from the decoy's catalogue entry, egress rules are never opened, and the image digest must be on the local allow-list. If ADR 0008 (#41) moves network setup into the agent, its bounding set becomes `CAP_NET_ADMIN` and nothing else, and the template says so in a comment.
+Why the agent has no capabilities: creating interfaces and editing nftables needs `CAP_NET_ADMIN`, and with that capability a compromised agent could flush the sandbox egress rules (#4). Instead `foiled-vmctl` does it as root and takes no rules, addresses or paths from the agent: the image must be approved on this host, the ports are the approved image's ports, the guest address and UID come from a slot it allocates, and it starts nothing unless the isolation ruleset is loaded and intact.
 
-The agent starts and stops those units through systemd over D-Bus. Allow exactly that with a polkit rule:
+The agent starts and stops those units through systemd over D-Bus. [`deploy/polkit/50-foiled-hostd.rules`](../../deploy/polkit/50-foiled-hostd.rules) allows exactly that.
 
-```js
-// /etc/polkit-1/rules.d/50-foiled-hostd.rules
-polkit.addRule(function (action, subject) {
-  if (action.id === "org.freedesktop.systemd1.manage-units" &&
-      subject.user === "foiled-agent") {
-    var unit = action.lookup("unit");
-    var verb = action.lookup("verb");
-    if (unit && /^foiled-(jailer|capture)@[a-z0-9-]{1,12}\.service$/.test(unit) &&
-        (verb === "start" || verb === "stop")) {
-      return polkit.Result.YES;
-    }
-  }
-});
-```
-
-Decoy IDs on the host are short (at most 10 characters; ADR 0003 uses 8 hex characters) because tap names such as `foil-<id>` must fit the Linux 15-character interface name limit.
+The short id keeps interface names such as `foil-0a1b2c3d` inside the Linux 15-character limit.
 
 Files the agent needs:
 
@@ -337,22 +327,51 @@ Files the agent needs:
 | `/etc/foiled/hostd.toml` | `root:foiled-agent 0640` | Ingest URL, host ID, R2 endpoint, buffer cap, control-plane job-signing public key. No secrets. |
 | `/etc/foiled/tls/host.key` | `foiled-agent:foiled-agent 0400` | The host's mTLS private key, generated on the host during enrolment (#31). Never copied off the host. |
 | `/etc/foiled/tls/host.crt` | `root:foiled-agent 0644` | Client certificate from the Cloudflare-managed CA. |
-| `/etc/foiled/allowlist/` | `root:foiled-agent 0750` | Catalogue digests this host may run (#5, #6). |
+| `/etc/foiled/allowlist/` | `root:foiled-agent 0750` | One file per approved guest image, written by `foiled-vmctl import`. |
+| `/etc/foiled/vmctl.toml` | `root:root 0644` | Frontend address, guest kernel digest and VM size, from [`vmctl.example.toml`](../../deploy/vmctl.example.toml). Read by root only. |
 
 TLS for decoys that need a real certificate (so the decoy looks less fake) is terminated inside the decoy path, not on the host. #4 records the frontend choice. Caddy's automatic HTTPS or certbot both work; HTTP-01 challenges need port 80 published on the decoy frontend. Certificates appear in Certificate Transparency logs, so use a decoy domain that has no link to your control-plane domain (see [cloudflare.md](cloudflare.md)).
+
+## Guest images
+
+A decoy boots a read-only root image built from the OCI image its catalogue entry pins. Build it on a builder, never on the sandbox host (ADR 0004):
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --locked --target x86_64-unknown-linux-musl -p foiled-guest-init -p foiled-emulators
+BIN=target/x86_64-unknown-linux-musl/release
+
+# A sandbox decoy, from its pinned image. The ports must match the catalogue entry.
+sudo build/rootfs/build-rootfs.sh --init $BIN/guest-init --out build/output/demo-app \
+  --image registry.example.com/foiled-demo-app@sha256:<digest> --port 8080/tcp
+
+# An emulator decoy (#30), from the emulator host and a built-in profile.
+sudo build/rootfs/build-rootfs.sh --init $BIN/guest-init --out build/output/redis \
+  --emulator $BIN/foiled-emulator --artefact emulator:redis/redis-7.0 --port 6379/tcp --mem-mib 128
+```
+
+Copy `rootfs.ext4` and `entry.json` to the host, read the entry, and approve it:
+
+```sh
+sudo /usr/local/lib/foiled/foiled-vmctl import rootfs.ext4 entry.json
+```
+
+That installs the image under its own digest in `/srv/jailer/images/` and adds it to `/etc/foiled/allowlist/`. Add the same artefact to `allowlist` in `hostd.toml`. To withdraw an image, delete its allow-list file: the next start is refused.
+
+**Guest kernel.** Any uncompressed Linux 6.1 or later kernel that Firecracker supports, with ext4, overlayfs, virtio block and net, devtmpfs, the 8250 serial console and `CONFIG_IP_PNP` built in. `scripts/firecracker-lab.sh` pins one of Firecracker's own CI kernels, which is fine for a lab. Build your own for production so that you control its updates.
 
 ## Bring-up checklist
 
 1. Provision Ubuntu Server LTS. Confirm KVM, size and provider terms from [Requirements](#requirements).
 2. Create your named admin account with an SSH key. Set up the [private management path](#private-management-path) and confirm SSH over it.
-3. Install base packages: `sudo apt install nftables chrony unattended-upgrades cryptsetup lvm2 tcpdump`. Enable `unattended-upgrades` for security updates.
+3. Install base packages: `sudo apt install nftables conntrack chrony unattended-upgrades cryptsetup lvm2 tcpdump polkitd`. Enable `unattended-upgrades` for security updates.
 4. Create the [Linux users](#linux-users).
 5. Build the [disk layout](#disk-layout), including the encrypted capture volume if you chose it. Cap journald at 2 GiB.
 6. Load the [host firewall](#host-firewall) and the refresh timer. From this point there is no public SSH.
 7. Apply the sandbox network config from ADR 0003 (#4): bridge or taps, forward chain, logging resolver, egress proxy.
-8. Install the jailer, Firecracker and `foiled-vmctl` to `/usr/local/lib/foiled/` (root-owned, `0755`), and `foiled-hostd` to `/usr/local/bin/`.
+8. Install the jailer, Firecracker, the guest kernel (`vmlinux`) and `foiled-vmctl` to `/usr/local/lib/foiled/` (root-owned, `0755`), and `foiled-hostd` to `/usr/local/bin/`. Check the Firecracker archive against its published SHA-256. Write `/etc/foiled/vmctl.toml`.
 9. Enrol the host (#31, host role): the agent generates its key on the host, uses the one-time enrolment token, and stores the certificate. Delete the enrolment token afterwards.
-10. Install the systemd units and polkit rule, then `sudo systemctl enable --now foiled-hostd`.
+10. Install `deploy/tmpfiles.d/foiled.conf` to `/etc/tmpfiles.d/` and run `sudo systemd-tmpfiles --create`. Install the systemd units and the polkit rule. [Approve the guest images](#guest-images). Then `sudo /usr/local/lib/foiled/foiled-vmctl check` must pass before `sudo systemctl enable --now foiled-hostd`.
 11. Run every check in [Verification](#verification). Only then let the console publish a decoy.
 
 ## Verification
@@ -361,6 +380,7 @@ Run these after bring-up and after every host change. #41 owns the automated ver
 
 | Check | Command | Expected |
 | --- | --- | --- |
+| Host is ready for micro-VMs | `sudo /usr/local/lib/foiled/foiled-vmctl check` | Every line starts with `ok`. |
 | No listener on a public address | `sudo ss -H -tulpn` | Every listener is on `127.0.0.1`, `::1`, the private management address or the sandbox gateway address. Nothing on `203.0.113.10`, `203.0.113.20`, `0.0.0.0` or `[::]`. |
 | No management port reachable from outside | From a machine you own, outside the private network: `nmap -Pn -sS -p- 203.0.113.10 203.0.113.20` and `nmap -Pn -sU --top-ports 200 203.0.113.10 203.0.113.20` | Only the published decoy ports on `203.0.113.20`. Nothing open on `203.0.113.10`. Scan only addresses you are responsible for. |
 | Agent hardening | `systemd-analyze security foiled-hostd.service` | Exposure rated "OK" or better. Review anything flagged medium or above. |
@@ -411,7 +431,7 @@ If you use it for a lab:
 | An attacker on the host abuses evidence uploads | C18 | Upload URLs are short-lived and single-object; the host holds no R2 credentials. | #9 tests |
 | An attacker on the host forges jobs for itself | C19 | The host holds only the control plane's public verification key. It cannot sign jobs. | #41 forged-job test |
 | An attacker on the host uses it against the internet | R1, threat model breakout step 10 | Host output chain allows only Cloudflare, update endpoints, DNS and time. Compromise triggers host rebuild (#8). | Egress `curl` check |
-| A compromised agent widens sandbox egress | C9 | The agent has no `CAP_NET_ADMIN`; network rules are applied only by the root-run `foiled-vmctl` step with fixed policy. | `systemd-analyze security`; the unit files |
+| A compromised agent widens sandbox egress | C9 | The agent has no `CAP_NET_ADMIN`; network rules are applied only by the root-run `foiled-vmctl` with fixed policy, and it cannot start a guest while the isolation rules are missing or changed. | `systemd-analyze security`; the unit files |
 
 ## Rotation and rebuild
 

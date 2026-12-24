@@ -9,7 +9,6 @@
 //! `docs/mvp-walkthrough.md`). Images are run by digest only.
 
 use foiled_core::agent::DeadlineStop;
-use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -18,7 +17,9 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::egress::{self, Cidr, Coverage, Family, Target};
-use crate::runtime::{DecoySpec, ExecMeta, Guest, RtResult, Runtime, RuntimeError, SnapshotKind};
+use crate::runtime::{
+    DeadlineLog, DecoySpec, ExecMeta, Feed, Guest, RtResult, Runtime, RuntimeError, SnapshotKind,
+};
 
 /// Which firewall listing proves the decoy network's egress block.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -303,16 +304,14 @@ pub struct DockerRuntime {
     pub cfg: DockerConfig,
     running: Mutex<Vec<String>>,
     host_id: String,
-    // Presence in Docker survives process restarts. Track which observed
-    // stops this process has already reported successfully.
-    stopped: Mutex<BTreeMap<(String, u32), bool>>,
+    deadlines: DeadlineLog,
 }
 
 /// How long one preflight command may run before it counts as a failure.
 const PREFLIGHT_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Drain both output pipes, kill and reap the command at its deadline.
-fn exec_deadline(argv: &[String], deadline: Duration) -> Result<String, String> {
+pub(crate) fn exec_deadline(argv: &[String], deadline: Duration) -> Result<String, String> {
     let (prog, args) = argv.split_first().ok_or("empty command")?;
     let mut child = Command::new(prog)
         .args(args)
@@ -390,7 +389,7 @@ impl DockerRuntime {
         let rt = DockerRuntime {
             cfg,
             host_id,
-            stopped: Mutex::new(BTreeMap::new()),
+            deadlines: DeadlineLog::default(),
             running: Mutex::new(Vec::new()),
         };
         match rt.verified_network() {
@@ -579,20 +578,7 @@ impl Runtime for DockerRuntime {
             format.into(),
         ])?;
         let guests = parse_inventory(&rows, &self.host_id, &self.cfg.network);
-        let now = crate::runtime::now_ms();
-        let mut stopped = self.stopped.lock().unwrap();
-        let mut observed_stops = BTreeMap::new();
-        for g in &guests {
-            if !g.running
-                && let Some(p) = &g.params
-                && p.hard_deadline <= now
-            {
-                let key = (g.decoy_id.clone(), p.generation);
-                let sent = stopped.get(&key).copied().unwrap_or(false);
-                observed_stops.insert(key, sent);
-            }
-        }
-        *stopped = observed_stops;
+        self.deadlines.observe(&guests, crate::runtime::now_ms());
         *self.running.lock().unwrap() = guests
             .iter()
             .filter(|g| g.running)
@@ -606,26 +592,19 @@ impl Runtime for DockerRuntime {
         Ok(())
     }
 
+    fn feed(&self, guest: &Guest) -> Option<Feed> {
+        Some(Feed::Command(
+            ["docker", "logs", "--follow", &guest.instance]
+                .map(str::to_string)
+                .to_vec(),
+        ))
+    }
+
     fn deadline_stops(&self) -> Vec<DeadlineStop> {
-        self.stopped
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, sent)| !**sent)
-            .take(100)
-            .map(|((id, generation), _)| DeadlineStop {
-                decoy_id: id.clone(),
-                generation: *generation,
-            })
-            .collect()
+        self.deadlines.pending()
     }
     fn acknowledge_deadline_stops(&self, stops: &[DeadlineStop]) {
-        let mut known = self.stopped.lock().unwrap();
-        for stop in stops {
-            if let Some(sent) = known.get_mut(&(stop.decoy_id.clone(), stop.generation)) {
-                *sent = true;
-            }
-        }
+        self.deadlines.acknowledge(stops);
     }
 
     fn running_now(&self) -> RtResult<Vec<String>> {

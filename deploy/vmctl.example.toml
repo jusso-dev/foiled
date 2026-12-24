@@ -1,0 +1,26 @@
+# Example /etc/foiled/vmctl.toml for foiled-vmctl (#3). Copy and edit.
+# Owned by root, mode 0644. The host agent can read it but never change it.
+
+# The decoy frontend address. The same value as FRONTEND_V4 in honeypot.nft.
+frontend_v4 = "203.0.113.20"
+
+# The guest kernel every micro-VM boots, and its digest. Checked at each start.
+kernel = "/usr/local/lib/foiled/vmlinux"
+kernel_sha256 = "<sha256 of the guest kernel>"
+
+firecracker = "/usr/local/lib/foiled/firecracker"
+jailer = "/usr/local/lib/foiled/jailer"
+
+# Size of each micro-VM. An allow-list entry can override memory and disk.
+# MemoryMax in foiled-jailer@.service must leave room for mem_mib plus about
+# 128 MiB for Firecracker itself.
+vcpus = 1
+mem_mib = 256
+disk_mib = 512
+
+# First of 1,000 reserved UIDs, one per VM. Must not overlap real accounts
+# or /etc/subuid.
+uid_base = 200000
+
+# Bandwidth cap per direction for each guest, in megabits per second.
+net_mbit = 20

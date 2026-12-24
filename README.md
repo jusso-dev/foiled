@@ -23,12 +23,14 @@ Pre-release. There is no tagged release or hosted service yet, and `main` is the
 
 - **Control plane**: a Rust (Axum) API on Cloudflare Workers with an [OpenAPI contract](api/openapi.yaml), D1 and Postgres stores, and a local mock server.
 - **Console and public pages**: the operator console (launch wizard, attempt triage, review queue, campaigns, exports) and public exploit pages, on a Workers front end.
-- **Hosts and sensors**: `foiled-hostd` leases signed jobs, supports mTLS and an offline buffer, and drives the Docker lab runtime with capture, quarantine and rotation.
+- **Hosts and sensors**: `foiled-hostd` leases signed jobs, supports mTLS and an offline buffer, and drives Firecracker micro-VMs (sandboxes and emulators) or, in a lab, Docker, with capture, quarantine, forensics and rotation.
 - **Decoys**: a catalogue with KEV, OSV and NVD sync, a reproducible image builder for digest-pinned vulnerable versions, Redis and SSL VPN portal emulator plug-ins, module manifests, instrumentation hooks and canaries.
 - **Analysis**: attempts with a noise score, timelines, IOC extraction, ATT&CK and CVE mapping, the confidence layer, campaign clustering, cautious actor association, enrichment and optional LLM correlation.
 - **Outputs**: STIX 2.1, MISP, IOC files and read-only TAXII 2.1, alert webhooks, an MCP server for agents, the radar and opt-in contribute-back to DShield, CrowdSec and SentryPeer.
 
-The Docker sandbox runtime is for local labs only. Operators configure the firewall, and hostd refuses to start a Docker decoy if it cannot verify that outbound connections are blocked ([#93](https://github.com/jusso-dev/foiled/issues/93)). Selecting Firecracker stops hostd at startup while its driver is under development ([#3](https://github.com/jusso-dev/foiled/issues/3)). Operators can explicitly select the recording runtime for a local dry run ([#91](https://github.com/jusso-dev/foiled/issues/91)). The [lab track](docs/mvp-walkthrough.md#lab-track) runs on one Linux machine with Docker.
+Internet-facing decoys run in Firecracker micro-VMs under the jailer, on a Linux host with KVM ([ADR 0012](docs/adr/0012-firecracker-runtime-as-built.md), [host guide](docs/deploy/vps.md)). hostd refuses to start without KVM, and a root-owned helper refuses to start a guest unless its image is approved on that host and the network isolation rules are loaded.
+
+The Docker runtime is for local labs only. Operators configure the firewall, and hostd refuses to start a Docker decoy if it cannot verify that outbound connections are blocked ([#93](https://github.com/jusso-dev/foiled/issues/93)). Operators can also select the recording runtime for a local dry run ([#91](https://github.com/jusso-dev/foiled/issues/91)). The [lab track](docs/mvp-walkthrough.md#lab-track) runs on one Linux machine with Docker.
 
 Review findings and hardening work are tracked as open [issues](https://github.com/jusso-dev/foiled/issues). Design and roadmap:
 

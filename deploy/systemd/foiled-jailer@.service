@@ -1,65 +1,70 @@
-# Foiled decoy micro-VM (#3) on a research sensor (#7): the Firecracker jailer
-# followed by Firecracker. Suggested template, to be tightened once the #3
-# runtime spike settles flags, cgroup placement and the capability list.
+# Foiled decoy micro-VM (#3) on a sandbox host (#7): foiled-vmctl, which then
+# becomes the Firecracker jailer, which then becomes Firecracker.
 #
-# Instance name is the short decoy ID (at most 12 characters), for example
-# foiled-jailer@web01.service. Started and stopped only by foiled-hostd.
+# Instance name is the short decoy id (8 hex characters, ADR 0003), for example
+# foiled-jailer@0a1b2c3d.service. Started and stopped only by foiled-hostd.
 #
 # Why root: the jailer must start as root to build the chroot, create device
-# nodes, join the network namespace and set cgroup limits. It then drops to a
-# per-VM UID (group foiled-decoy) before it runs Firecracker, so the guest's
-# VMM never runs as root.
+# nodes and join the network namespace. It drops to a per-VM UID (group
+# foiled-decoy) before it runs Firecracker, so the VMM never runs as root.
 #
-# foiled-hostd writes the job spec and jailer.env for the decoy. foiled-vmctl
-# (planned, #41 with #4) runs as root and refuses anything outside fixed policy:
-#   - FOILED_VM_UID inside the reserved range, FOILED_DECOY_GID equal to the
-#     foiled-decoy group
-#   - image digest on the local allow-list in /etc/foiled/allowlist (#5, #6)
-#   - guest address inside 10.85.0.0/16
-#   - published ports taken from the catalogue entry, never a management port
-#   - no egress rule is ever opened (egress goes through the #4 proxy only)
-# It then stages the image into the chroot, creates the netns, the host-side
-# interface foil-<id> and the DNAT rules.
+# Why one process does it all: foiled-hostd writes the VM spec, so the spec is
+# read once and never again. A separate ExecStartPre= check followed by an
+# EnvironmentFile= would let a compromised agent swap the file, and with it
+# the UID, between the two. Each Exec line also gets its own mount namespace,
+# so a network namespace made in one would not exist in the next.
+#
+# foiled-vmctl refuses anything outside root-owned policy:
+#   - the artefact must be in /etc/foiled/allowlist/, and the root image and
+#     guest kernel must match their digests
+#   - the ports must be the ones the allow-list entry names
+#   - address, UID, memory, disk and bandwidth are chosen here, never by the agent
+#   - the ruleset in configs/nftables/honeypot.nft must be loaded and intact
+#   - a generation runs at most once
 
 [Unit]
 Description=Foiled decoy micro-VM %i
 Documentation=https://github.com/jusso-dev/foiled/blob/main/docs/deploy/vps.md
 After=network-online.target nftables.service
-Requires=nftables.service
 RequiresMountsFor=/var/lib/foiled/guests /srv/jailer
 
 [Service]
-Type=exec
-EnvironmentFile=/var/lib/foiled/guests/decoys/%i/jailer.env
-ExecStartPre=/usr/local/lib/foiled/foiled-vmctl prepare %i
-ExecStart=/usr/local/lib/foiled/jailer \
-    --id %i \
-    --exec-file /usr/local/lib/foiled/firecracker \
-    --uid ${FOILED_VM_UID} \
-    --gid ${FOILED_DECOY_GID} \
-    --chroot-base-dir /srv/jailer \
-    --netns /run/netns/foiled-%i \
-    --cgroup-version 2 \
-    -- \
-    --config-file vm.json \
-    --no-api
-# Removes DNAT, interface, netns and chroot. Keeps the writable overlay for
-# forensics until rotation (#8) wipes it.
+# foiled-vmctl reports ready just before it becomes the jailer, so a start that
+# is refused fails `systemctl start` instead of looking like a crashed guest.
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/lib/foiled/foiled-vmctl run %i
+# Closes published ports, removes the interface and the jail, and hands the
+# writable drive to the agent as evidence. Runs however the VM ended.
 ExecStopPost=/usr/local/lib/foiled/foiled-vmctl cleanup %i
 
 # Never restart a guest on its own. A guest that died may be compromised, and
 # a compromised guest is rebuilt from its catalogue digest, never rebooted
 # from its current disk (threat model C4, #8).
 Restart=no
+TimeoutStartSec=90s
 TimeoutStopSec=30s
+# Kill the VMM at once: never ask a guest to shut down. The console writer
+# gets until the end of the clean-up to store the last lines.
+KillMode=mixed
+KillSignal=SIGKILL
+
+# Limits for the VMM and the console writer together. MemoryMax= must leave
+# about 128 MiB above the guest memory in /etc/foiled/vmctl.toml. Raise it
+# with a drop-in for larger guests.
+MemoryMax=512M
+MemorySwapMax=0
+CPUQuota=150%
+TasksMax=64
+LimitCORE=0
 
 NoNewPrivileges=yes
-# Capabilities the jailer and foiled-vmctl need while they are still root.
-# Firecracker itself runs with none after the jailer drops privileges.
+# What the jailer and foiled-vmctl need while they are still root. Firecracker
+# itself runs with none after the jailer drops privileges.
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_MKNOD CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID CAP_NET_ADMIN CAP_SYS_RESOURCE
 
 ProtectSystem=strict
-ReadWritePaths=/srv/jailer /var/lib/foiled/guests/decoys/%i /run/netns
+ReadWritePaths=/srv/jailer /run/netns /run/foiled-vm -/var/lib/foiled/guests/decoys/%i
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelModules=yes
@@ -73,6 +78,9 @@ RestrictRealtime=yes
 DevicePolicy=closed
 DeviceAllow=/dev/kvm rwm
 DeviceAllow=/dev/net/tun rwm
+# The jailer makes this node in every jail. Creating it is allowed, opening it
+# is not: only snapshot restore uses it, and Foiled never restores a guest.
+DeviceAllow=/dev/userfaultfd m
 
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 SystemCallArchitectures=native

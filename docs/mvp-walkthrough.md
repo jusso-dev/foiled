@@ -3,7 +3,7 @@
 The smallest useful loop (#22): an attacker hits a known-weak service, we keep the evidence, we reset the guest, and we export the source addresses. This page has two tracks.
 
 - **Lab track (runnable today).** One Linux machine with Docker. Uses the Docker lab runtime, a local registry and the in-memory mock control plane, all on loopback. Every step is in [`scripts/mvp-lab.sh`](../scripts/mvp-lab.sh), and CI runs that script on every pull request (`MVP lab walkthrough (Docker)`), so this track is known to work.
-- **VPS track (production shape).** Ubuntu LTS with KVM, the Workers control plane, Firecracker and the ADR 0003 network. The control plane, agent, gate, protocol, capture and export are the same code as the lab track. The Firecracker driver behind the agent's runtime interface is not written yet (follow-up under #3), so this track cannot be completed end to end today. It is documented so the remaining gap is explicit.
+- **VPS track (production shape).** Ubuntu LTS with KVM, the Workers control plane, Firecracker and the ADR 0003 network. The control plane, agent, gate, protocol, capture and export are the same code as the lab track. CI runs the Firecracker part on a runner with KVM.
 
 **The Docker lab runtime is not production-safe.** A container is a weaker boundary than a micro-VM (ADR 0002), the agent refuses Docker on a host marked `publicly_exposed`, and the lab binds every port to `127.0.0.1`. Do not put the lab on a public IP.
 
@@ -113,11 +113,11 @@ Production shape, per [deploy/vps.md](deploy/vps.md) and [deploy/workers.md](dep
 
 1. Control plane on Workers: D1 and Postgres migrations applied, `JOB_SIGNING_KEY` and R2 secrets set, the console behind Cloudflare Access, the ingest hostname behind mTLS. This repository never deploys; an operator does.
 2. A clean Ubuntu LTS VPS with KVM, users and disk laid out as in the deploy guide, the [nftables ruleset](../configs/nftables/honeypot.nft) loaded, and the host agent enrolled with a client certificate.
-3. Build the demo image (ADR 0004) and push it to a registry you control; pin the digest in the catalogue entry and the host allow-list.
-4. Run `foiled-hostd` with `sandbox_runtime = "firecracker"`. Today it exits with an error at this step (see below).
+3. Build the demo image (ADR 0004) and push it to a registry you control. Pin the digest in the catalogue entry and in the agent's allow-list. Then build its root image and approve it on the host, as in [Guest images](deploy/vps.md#guest-images).
+4. Run `foiled-vmctl check`, then start `foiled-hostd` with `sandbox_runtime = "firecracker"`.
 5. Launch, exploit, verify egress with the ADR 0003 operator checklist, rotate and export exactly as in the lab track, using the console or the API with your token.
 
-**What is missing today:** step 4 stops. The Firecracker driver is follow-up work under #3, and `foiled-hostd` refuses to start with a runtime it does not have rather than fall back to one that runs nothing (#91). Everything around it (signed jobs, the gate, the executor's rotate and destroy sequences, capture envelopes, the buffer, ingest, export, audit) is the code the lab track exercises.
+**Try it on a throwaway machine.** [`scripts/firecracker-lab.sh`](../scripts/firecracker-lab.sh) runs steps 2 to 5 on one Linux machine with KVM, with the shipped units, polkit rule and ruleset, the mock control plane, and an attacker in its own network namespace. It changes users, units and firewall rules, so it asks for `FOILED_LAB_HOST=1`. CI runs it on every pull request.
 
 **Dry runs.** To exercise the control loop without Docker, a lab host that is not publicly exposed can set `sandbox_runtime = "fake"`. That is the recording runtime: every call succeeds and nothing runs. The agent reports `fake` in its heartbeats, the registry shows it, and every decoy it builds is marked as a dry run in the API (`dry_run: true`) and the console, so it is never mistaken for a working decoy. The agent refuses `fake` on a publicly exposed host.
 

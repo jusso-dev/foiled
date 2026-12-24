@@ -10,6 +10,7 @@ use foiled_core::agent::DecoyParams;
 use foiled_core::capture::{
     CaptureEvent, Channel, Endpoint, HookEvent, HookStage, MAX_EVENT_BYTES, Severity,
 };
+use foiled_core::catalogue::DecoyKind;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -94,11 +95,40 @@ fn floor(s: &str, mut i: usize) -> usize {
     i
 }
 
+/// An emulator writes whole envelopes (`foiled_emulators::sink`). Keep what
+/// it observed and replace every field a decoy may not set: who it is, which
+/// evidence it points at, and the event id, which must not collide with one
+/// from another decoy.
+fn envelope_to_event(decoy_id: &str, params: &DecoyParams, line: &str) -> Option<CaptureEvent> {
+    let mut e: CaptureEvent = serde_json::from_str(line).ok()?;
+    e.event_id = event_id(decoy_id, params.generation, line);
+    e.decoy_id = decoy_id.to_string();
+    e.catalogue_id = params.catalogue_id.clone();
+    e.decoy_kind = params.decoy_kind;
+    e.generation = Some(params.generation);
+    e.multiple_senders = false;
+    e.payload_ref = None;
+    e.attempt_id = None;
+    e.source = None;
+    e.tenant_id = None;
+    if let Some(h) = e.hook.as_mut() {
+        h.catalogue_id = params.catalogue_id.clone();
+        h.request_slice_ref = None;
+    }
+    // One event ingest refuses would hold up the rest of its batch.
+    e.problems(crate::runtime::now_ms()).is_empty().then_some(e)
+}
+
 /// One envelope for one log line, or `None` for lines that are not
 /// attacker activity (start-up records, garbage).
 pub fn line_to_event(decoy_id: &str, params: &DecoyParams, line: &str) -> Option<CaptureEvent> {
+    // A serial console ends lines with CR LF.
+    let line = line.trim_end();
     if line.len() > MAX_EVENT_BYTES {
         return None;
+    }
+    if params.decoy_kind == DecoyKind::Emulation {
+        return envelope_to_event(decoy_id, params, line);
     }
     let rec: Map<String, Value> = serde_json::from_str(line).ok()?;
     let ts = parse_utc_ms(rec.get("ts")?.as_str()?)?;
@@ -202,7 +232,7 @@ pub fn line_to_event(decoy_id: &str, params: &DecoyParams, line: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use foiled_core::catalogue::{DecoyKind, ListenPort, Protocol};
+    use foiled_core::catalogue::{ListenPort, Protocol};
 
     fn params() -> DecoyParams {
         DecoyParams {
@@ -276,6 +306,33 @@ mod tests {
         assert_eq!(h.stage, HookStage::PostExploit);
         assert_eq!((h.sequence_no, h.t_offset_ms), (2, 15));
         assert_eq!(h.file_writes, vec!["/tmp/x.sh".to_string()]);
+    }
+
+    #[test]
+    fn emulator_envelopes_cannot_claim_another_identity() {
+        let mut p = params();
+        p.decoy_kind = DecoyKind::Emulation;
+        p.catalogue_id = "emulator/redis/7.0".into();
+        let line = serde_json::json!({
+            "event_id": "chosen-by-the-guest", "ts": crate::runtime::now_ms(),
+            "decoy_id": "someone-else", "catalogue_id": "other/x/1", "decoy_kind": "sandbox",
+            "generation": 99, "channel": "application", "severity": "medium",
+            "src": {"ip": "203.0.113.7", "port": 4000},
+            "payload_ref": "r2://evidence/other-tenant/x", "attempt_id": "a1", "tenant_id": "t9",
+            "data": {"protocol": "redis", "command": "PING"}
+        })
+        .to_string();
+        let e = line_to_event("d1", &p, &format!("{line}\r")).unwrap();
+        assert_eq!((e.decoy_id.as_str(), e.generation), ("d1", Some(1)));
+        assert_eq!(e.catalogue_id, "emulator/redis/7.0");
+        assert_eq!(e.decoy_kind, DecoyKind::Emulation);
+        assert_ne!(e.event_id, "chosen-by-the-guest");
+        assert_eq!(e.payload_ref, None);
+        assert_eq!((e.attempt_id, e.tenant_id), (None, None));
+        assert_eq!(e.data["command"], "PING");
+        assert!(line_to_event("d1", &p, "[    0.1] Linux version").is_none());
+        // A sandbox decoy's log is never read as an envelope.
+        assert!(line_to_event("d1", &params(), &line).is_none());
     }
 
     #[test]

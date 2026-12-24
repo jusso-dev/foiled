@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 17 October 2026. Tracks #4.
+Proposed, 17 October 2026. Tracks #4. Amended by [ADR 0012](0012-firecracker-runtime-as-built.md): the root helper `foiled-vmctl` applies the per-decoy network rules, not the host agent, and a Firecracker guest's tap sits in its own namespace behind a veth pair.
 
 Related: #2 (threat model), #3 (sandbox runtime, ADR 0002), #7 (deployment modes), #8 (rotation), #9 (capture layer), #30 (emulation plug-ins), #40 (Axum on Workers, ADR 0009), #41 (sandbox host agent, ADR 0008).
 
@@ -224,7 +224,11 @@ systemctl enable nftables
 sysctl -w net.ipv4.ip_forward=1
 ```
 
-The shipped file already contains the two `published_tcp` elements for this example (`203.0.113.10 . 80` and `. 443` to `10.85.1.2`).
+The shipped file publishes nothing. In production `foiled-vmctl` opens a decoy's ports once it is healthy. For this example, add them by hand:
+
+```sh
+nft add element inet foiled published_tcp '{ 203.0.113.10 . 80 : 10.85.1.2, 203.0.113.10 . 443 : 10.85.1.2 }'
+```
 
 **3. Egress services namespace**
 

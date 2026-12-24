@@ -16,7 +16,7 @@ What is real and what is not:
 
 ## What runs on an edge sensor
 
-- **Emulations (#30)**: the default. A sensor only accepts decoys placed on it, and the control plane refuses `sandbox` catalogue entries for a sensor unless the tenant admin set `sandbox_allowed` when registering it.
+- **Emulations (#30)**: the default. They run in Firecracker micro-VMs, so the machine needs KVM ([ADR 0012](../adr/0012-firecracker-runtime-as-built.md)). A sensor only accepts decoys placed on it, and the control plane refuses `sandbox` catalogue entries for a sensor unless the tenant admin set `sandbox_allowed` when registering it.
 - **Full sandboxes**: optional and heavy. They need KVM, Firecracker, the jailer and the network boundary from [ADR 0003](../adr/0003-network-isolation.md) on someone else's machine, with the same containment duties as a research host ([vps.md](vps.md)). Only enable them where the host owner can meet those.
 - **Contribute-back**: off by default on edge sensors; the sensor's `share_opt_in` and its local veto decide ([contribute-back.md](../contribute-back.md)).
 

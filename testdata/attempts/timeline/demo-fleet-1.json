@@ -46,7 +46,7 @@
     "filter": "host 198.51.100.23",
     "from_ms": 1792285323000,
     "to_ms": 1792285333000,
-    "host_glob": "dcy-redis-1/ring.pcap*",
+    "host_glob": "dcy-redi/ring-*.pcap*",
     "r2_prefix": "t1/dcy-redis-1/_/network/",
     "output_path": "attempts/att_b7fa7221fcf4b6d01cd5b680/attempt.pcap"
   },
