@@ -208,8 +208,14 @@ async fn run(cfg: HostConfig) {
         None
     };
     let (current_cp, shipper_cp) = tokio::sync::watch::channel(agent.cp.clone());
+    let shipper = Shipper::new(agent.runtime.clone(), agent.buffer.clone());
+    let pruner = tokio::spawn(foiled_hostd::evidence::prune(
+        agent.runtime.clone(),
+        cfg.evidence.clone(),
+        shipper.in_use(),
+    ));
     let shipper = tokio::spawn(foiled_hostd::evidence::run(
-        Shipper::new(agent.runtime.clone(), agent.buffer.clone()),
+        shipper,
         cfg.evidence.clone(),
         shipper_cp,
     ));
@@ -247,6 +253,7 @@ async fn run(cfg: HostConfig) {
     }
     // An upload cut short is repeated after the restart, under the same name.
     shipper.abort();
+    pruner.abort();
     if let Some((task, writer)) = supervisor {
         let _ = shutdown.send(true);
         let _ = task.await;

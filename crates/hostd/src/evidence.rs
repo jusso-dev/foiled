@@ -1,5 +1,9 @@
-//! Ship large evidence straight to R2 (ADR 0005, ADR 0008): packet captures
-//! and the writable drives of compromised guests.
+//! Ship packet captures straight to R2 (ADR 0005, ADR 0008).
+//!
+//! Only packet captures. The drive of a compromised guest is far more
+//! intrusive, and belongs in a separate bucket with its own retention and an
+//! audited read scope (`docs/rotation.md#forensic-snapshots`). That does not
+//! exist yet, so drives stay on this host.
 //!
 //! The control plane mints an upload URL for one object, named by its
 //! SHA-256. The bytes never pass through a Worker, and this host never holds
@@ -13,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use foiled_core::capture::{CaptureEvent, Channel, EVIDENCE_OBJECT, Endpoint, Severity};
@@ -29,8 +33,8 @@ use crate::runtime::Runtime;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceConfig {
-    /// Send packet captures and forensic drives to the control plane's
-    /// evidence bucket. Off keeps them on this host until the cap below.
+    /// Send packet captures to the control plane's evidence bucket. Off keeps
+    /// them on this host until the cap below.
     #[serde(default = "default_upload")]
     pub upload: bool,
     /// Most disk that captures waiting for upload may use. Over it, the
@@ -61,30 +65,7 @@ impl Default for EvidenceConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Object {
-    /// One finished file of a decoy's packet capture ring.
-    Pcap,
-    /// The writable drive of a stopped, compromised guest.
-    Drive,
-}
-
-impl Object {
-    fn channel(self) -> Channel {
-        match self {
-            Object::Pcap => Channel::Network,
-            Object::Drive => Channel::Filesystem,
-        }
-    }
-    fn as_str(self) -> &'static str {
-        match self {
-            Object::Pcap => "pcap",
-            Object::Drive => "forensic_drive",
-        }
-    }
-}
-
-/// Which decoy a piece of evidence belongs to. Written by the runtime when
+/// Which decoy a packet capture belongs to. Written by the runtime when
 /// recording starts, because the decoy may be gone by the time it is shipped.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Origin {
@@ -97,12 +78,11 @@ pub struct Origin {
     pub guest_ip: String,
 }
 
-/// One finished file, ready to ship. Nothing writes to it any more, and its
+/// One finished packet capture file, ready to ship. Nothing writes to it any more, and its
 /// path is never used for anything else.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Evidence {
     pub path: PathBuf,
-    pub object: Object,
     pub origin: Origin,
     /// Unix ms of the last write: when the evidence was recorded.
     pub taken_at: i64,
@@ -124,7 +104,7 @@ fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {
 
 fn envelope(e: &Evidence, sha256: &str, size: u64, stored: &StoredObject) -> CaptureEvent {
     let mut data = Map::new();
-    data.insert(EVIDENCE_OBJECT.into(), Value::from(e.object.as_str()));
+    data.insert(EVIDENCE_OBJECT.into(), Value::from("pcap"));
     data.insert("size".into(), Value::from(size));
     let id = Sha256::digest(
         format!("{}\n{}\n{sha256}", e.origin.decoy_id, e.origin.generation).as_bytes(),
@@ -137,7 +117,7 @@ fn envelope(e: &Evidence, sha256: &str, size: u64, stored: &StoredObject) -> Cap
         catalogue_id: e.origin.catalogue_id.clone(),
         decoy_kind: e.origin.decoy_kind,
         generation: Some(e.origin.generation),
-        channel: e.object.channel(),
+        channel: Channel::Network,
         severity: Severity::Info,
         src: Endpoint {
             ip: e.origin.guest_ip.clone(),
@@ -166,6 +146,22 @@ pub struct Shipper {
     /// only the local copy still to be deleted (`true`). What has worked is
     /// not done again.
     stored: HashMap<PathBuf, (StoredObject, bool)>,
+    /// The file being hashed or sent right now. Pruning goes on meanwhile and
+    /// must pass over it.
+    current: InUse,
+}
+
+/// The one file the shipper is working on.
+#[derive(Clone, Default)]
+pub struct InUse(Arc<Mutex<Option<PathBuf>>>);
+
+impl InUse {
+    fn set(&self, path: Option<PathBuf>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = path;
+    }
+    pub fn is(&self, path: &Path) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(path)
+    }
 }
 
 impl Shipper {
@@ -176,12 +172,23 @@ impl Shipper {
             refused: HashSet::new(),
             hashed: HashMap::new(),
             stored: HashMap::new(),
+            current: InUse::default(),
         }
+    }
+
+    pub fn in_use(&self) -> InUse {
+        self.current.clone()
     }
 
     /// Ship everything that is ready. Stops at the first sign that the
     /// control plane or the bucket is unavailable and keeps the rest.
     pub async fn ship(&mut self, cp: &ControlPlane) -> Result<usize, ClientError> {
+        let result = self.ship_ready(cp).await;
+        self.current.set(None);
+        result
+    }
+
+    async fn ship_ready(&mut self, cp: &ControlPlane) -> Result<usize, ClientError> {
         let local = |e: String| ClientError::Unavailable(e);
         let rt = self.runtime.clone();
         let ready = tokio::task::spawn_blocking(move || rt.evidence())
@@ -194,6 +201,11 @@ impl Shipper {
         let mut sent = 0;
         for item in ready {
             if self.refused.contains(&item.path) {
+                continue;
+            }
+            self.current.set(Some(item.path.clone()));
+            // Pruned since the list was made.
+            if !item.path.exists() {
                 continue;
             }
             let (sha256, size) = match self.hashed.get(&item.path) {
@@ -221,7 +233,7 @@ impl Shipper {
                 None => {
                     let request = UploadRequest {
                         decoy_id: item.origin.decoy_id.clone(),
-                        channel: item.object.channel(),
+                        channel: Channel::Network,
                         sha256: sha256.clone(),
                         size,
                     };
@@ -250,11 +262,9 @@ impl Shipper {
                     .insert(item.path.clone(), (stored.clone(), true));
             }
             let (rt, done) = (self.runtime.clone(), item.clone());
-            let deleted = tokio::task::spawn_blocking(move || {
-                rt.evidence_shipped(&done, &stored.payload_ref)
-            })
-            .await
-            .map_err(|e| local(e.to_string()))?;
+            let deleted = tokio::task::spawn_blocking(move || rt.evidence_shipped(&done))
+                .await
+                .map_err(|e| local(e.to_string()))?;
             if let Err(e) = deleted {
                 eprintln!(
                     "foiled-hostd: evidence {} is stored but not deleted here: {e}",
@@ -268,39 +278,52 @@ impl Shipper {
     }
 }
 
-/// Ship and prune until the agent stops. On its own task, because one upload
-/// can take minutes and must not hold up jobs or heartbeats.
+/// Ship until the agent stops. On its own task, because one upload can take
+/// minutes and must not hold up jobs, heartbeats or [`prune`].
 pub async fn run(
     mut shipper: Shipper,
     cfg: EvidenceConfig,
     cp: tokio::sync::watch::Receiver<ControlPlane>,
 ) {
-    let mut tick = tokio::time::interval(Duration::from_secs(cfg.interval_secs.max(1)));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    if !cfg.upload {
+        return;
+    }
+    let mut tick = every(&cfg);
     let (mut failures, mut skip) = (0u32, 0u32);
     loop {
         tick.tick().await;
-        if cfg.upload && skip > 0 {
+        if skip > 0 {
             skip -= 1;
-        } else if cfg.upload {
-            // Always the current certificate: it is renewed while we run.
-            let current = cp.borrow().clone();
-            match shipper.ship(&current).await {
-                Ok(_) => failures = 0,
-                Err(e) => {
-                    // Each try can send a whole file. Back off to one in 64
-                    // rounds, about an hour at the default interval.
-                    skip = (1 << failures.min(6)) - 1;
-                    failures += 1;
-                    eprintln!(
-                        "foiled-hostd: evidence stays on this host, next try in {} rounds: {e}",
-                        skip + 1
-                    );
-                }
+            continue;
+        }
+        // Always the current certificate: it is renewed while we run.
+        let current = cp.borrow().clone();
+        match shipper.ship(&current).await {
+            Ok(_) => failures = 0,
+            Err(e) => {
+                // Each try can send a whole file. Back off to one in 64
+                // rounds, about an hour at the default interval.
+                skip = (1 << failures.min(6)) - 1;
+                failures += 1;
+                eprintln!(
+                    "foiled-hostd: evidence stays on this host, next try in {} rounds: {e}",
+                    skip + 1
+                );
             }
         }
-        let (rt, max) = (shipper.runtime.clone(), cfg.max_bytes);
-        match tokio::task::spawn_blocking(move || rt.prune_evidence(max)).await {
+    }
+}
+
+/// Hold packet captures to the cap until the agent stops, however long an
+/// upload takes.
+pub async fn prune(runtime: Arc<dyn Runtime>, cfg: EvidenceConfig, in_use: InUse) {
+    let mut tick = every(&cfg);
+    loop {
+        tick.tick().await;
+        let (rt, max, busy) = (runtime.clone(), cfg.max_bytes, in_use.clone());
+        let gone =
+            tokio::task::spawn_blocking(move || rt.prune_evidence(max, &|p| busy.is(p))).await;
+        match gone {
             Ok(Ok(0)) => {}
             Ok(Ok(n)) => eprintln!(
                 "foiled-hostd: over evidence.max_bytes: deleted {n} bytes of packet capture that was never uploaded"
@@ -309,4 +332,10 @@ pub async fn run(
             Err(e) => eprintln!("foiled-hostd: prune evidence: {e}"),
         }
     }
+}
+
+fn every(cfg: &EvidenceConfig) -> tokio::time::Interval {
+    let mut tick = tokio::time::interval(Duration::from_secs(cfg.interval_secs.max(1)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick
 }

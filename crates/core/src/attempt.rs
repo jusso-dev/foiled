@@ -352,10 +352,12 @@ pub fn group(
         };
 
         let a = &mut attempts[idx];
+        // Stored evidence is attached by reference. It is not something that
+        // happened in the attempt, so it does not count as one of its events.
         if !e.is_evidence_object() {
             a.last_seen = a.last_seen.max(e.ts);
+            a.event_ids.push(e.event_id.clone());
         }
-        a.event_ids.push(e.event_id.clone());
         for r in e
             .payload_ref
             .iter()
@@ -540,11 +542,12 @@ mod tests {
         let a = &attempts[0];
         assert_eq!(a.src, "198.51.100.9");
         assert_eq!(a.payload_refs.len(), 1, "the analyst can find the packets");
+        assert_eq!(a.event_ids, ["e1"], "and exports count one event");
         assert_eq!((a.last_seen, a.state), (T0, AttemptState::Probe));
 
         let mut drive = stored_pcap("p2", T0 + 2000);
         drive["channel"] = json!("filesystem");
-        drive["data"]["evidence_object"] = json!("forensic_drive");
+        drive["data"]["evidence_object"] = json!("fs_diff");
         let events = parse(vec![probe, drive]);
         let (attempts, _) = group(&events, 60_000, &ExtraSignals::new());
         assert_eq!(attempts[0].state, AttemptState::Probe, "not a file write");

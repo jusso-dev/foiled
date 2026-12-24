@@ -23,7 +23,7 @@ Pre-release. There is no tagged release or hosted service yet, and `main` is the
 
 - **Control plane**: a Rust (Axum) API on Cloudflare Workers with an [OpenAPI contract](api/openapi.yaml), D1 and Postgres stores, and a local mock server.
 - **Console and public pages**: the operator console (launch wizard, attempt triage, review queue, campaigns, exports) and public exploit pages, on a Workers front end.
-- **Hosts and sensors**: `foiled-hostd` leases signed jobs, supports mTLS and an offline buffer, and drives Firecracker micro-VMs (sandboxes and emulators) or, in a lab, Docker, with packet and event capture, forensic snapshots, rotation, and evidence uploads straight to R2.
+- **Hosts and sensors**: `foiled-hostd` leases signed jobs, supports mTLS and an offline buffer, and drives Firecracker micro-VMs (sandboxes and emulators) or, in a lab, Docker, with packet and event capture, forensic snapshots, rotation, and packet capture uploads straight to R2.
 - **Decoys**: a catalogue with KEV, OSV and NVD sync, a reproducible image builder for digest-pinned vulnerable versions, Redis and SSL VPN portal emulator plug-ins, module manifests, instrumentation hooks and canaries.
 - **Analysis**: attempts with a noise score, timelines, IOC extraction, ATT&CK and CVE mapping, the confidence layer, campaign clustering, cautious actor association, enrichment and optional LLM correlation.
 - **Outputs**: STIX 2.1, MISP, IOC files and read-only TAXII 2.1, alert webhooks, an MCP server for agents, the radar and opt-in contribute-back to DShield, CrowdSec and SentryPeer.

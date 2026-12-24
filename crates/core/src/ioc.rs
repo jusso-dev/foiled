@@ -2036,7 +2036,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_drive_is_not_a_step_in_the_attack() {
+    fn a_stored_object_is_not_a_step_in_the_attack() {
         let fingerprints = |events: Vec<Value>| {
             let (_, x) = run(&parse(events), ExtractOptions::default());
             values(&x, IocType::BehaviourFingerprint)
@@ -2049,15 +2049,15 @@ mod tests {
             T0 + 60,
             "filesystem",
             "10.85.1.2",
-            json!({"evidence_object": "forensic_drive", "size": 1024}),
+            json!({"evidence_object": "fs_diff", "size": 1024}),
         );
         drive["payload_ref"] = json!(format!("r2://b/t1/d1/_/filesystem/{}", "a".repeat(64)));
 
-        // One step is too few for a fingerprint, and the drive adds none.
+        // One step is too few for a fingerprint, and the object adds none.
         let one = hook("h1", T0, "203.0.113.7", "post_exploit", json!({}));
         assert!(fingerprints(vec![one.clone(), drive.clone()]).is_empty());
 
-        // A real fingerprint stays the same once the drive is uploaded.
+        // A real fingerprint stays the same once the object is uploaded.
         let request = ev(
             "a1",
             T0 - 10,

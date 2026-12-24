@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::docker::exec_deadline;
-use crate::evidence::{Evidence, Object, Origin};
+use crate::evidence::{Evidence, Origin};
 use crate::runtime::{
     DeadlineLog, DecoySpec, ExecMeta, Feed, Guest, RtResult, Runtime, RuntimeError, SnapshotKind,
     now_ms,
@@ -178,10 +178,6 @@ pub struct SnapshotManifest {
     pub sha256: String,
     pub size: u64,
     pub taken_at: i64,
-    pub origin: Origin,
-    /// Set once the drive is in the evidence bucket and gone from here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload_ref: Option<String>,
 }
 
 /// Written next to a packet ring: `ring-<run>.json`. Outlives the decoy.
@@ -223,8 +219,8 @@ pub struct FirecrackerRuntime {
     deadlines: DeadlineLog,
     /// One lock per decoy: a slow start must not delay another's freeze.
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// Packet files nobody can be found for, so each is logged once.
-    unknown: Mutex<HashSet<PathBuf>>,
+    /// Files with a problem that has been logged.
+    told: Mutex<HashSet<PathBuf>>,
 }
 
 fn err(what: &str, e: impl std::fmt::Display) -> RuntimeError {
@@ -313,7 +309,7 @@ impl FirecrackerRuntime {
             running: Mutex::default(),
             deadlines: DeadlineLog::default(),
             locks: Mutex::default(),
-            unknown: Mutex::default(),
+            told: Mutex::default(),
         }
     }
 
@@ -480,26 +476,18 @@ impl FirecrackerRuntime {
         }
     }
 
-    /// The guest address is only known while the VM runs, so it is kept in
-    /// the decoy's directory for the snapshot that comes after.
+    /// Only while the VM runs: its address is in the state root keeps for it.
     fn origin(&self, id: &str, r: &Record) -> RtResult<Origin> {
-        let kept = self.layout.decoy(id).join("origin.json");
-        if let Ok(b) = fs::read(&kept) {
-            return serde_json::from_slice(&b).map_err(|e| err("decoy origin", e));
-        }
         let vm: VmState = fs::read(self.layout.state(id))
             .map_err(|e| err("VM state", e))
             .and_then(|b| serde_json::from_slice(&b).map_err(|e| err("VM state", e)))?;
-        let origin = Origin {
+        Ok(Origin {
             decoy_id: r.decoy_id.clone(),
             generation: r.params.generation,
             catalogue_id: r.params.catalogue_id.clone(),
             decoy_kind: r.params.decoy_kind,
             guest_ip: vm.guest_v4.to_string(),
-        };
-        let text = serde_json::to_vec(&origin).map_err(|e| err("encode", e))?;
-        write_new(&kept, &text).map_err(|e| err("decoy origin", e))?;
-        Ok(origin)
+        })
     }
 
     /// Every ring file on the capture volume that nothing writes to any
@@ -515,15 +503,8 @@ impl FirecrackerRuntime {
             .filter_map(|d| d.file_name().into_string().ok())
             .filter(|n| is_short_id(n))
             .collect();
-        let units: Vec<String> = ids.iter().map(|id| capture(id)).collect();
-        // Asked before listing: a run that starts in between is not in
-        // `active`, so its files are recognised by age below.
-        let active = self
-            .units
-            .invocations(&units)
-            .map_err(|e| err("systemd", e))?;
-        for (id, active) in ids.into_iter().zip(active) {
-            let mut files: Vec<RingFile> = fs::read_dir(self.captures.join(&id))
+        let list = |id: &String| -> Vec<RingFile> {
+            fs::read_dir(self.captures.join(id))
                 .into_iter()
                 .flatten()
                 .flatten()
@@ -539,7 +520,18 @@ impl FirecrackerRuntime {
                         claimed: rest.contains('.'),
                     })
                 })
-                .collect();
+                .collect()
+        };
+        // Listed before asking which runs are active: a run that is not
+        // active any more cannot write to a file that is already listed, and
+        // the files of a run that starts later are not in the list.
+        let listed: Vec<Vec<RingFile>> = ids.iter().map(list).collect();
+        let units: Vec<String> = ids.iter().map(|id| capture(id)).collect();
+        let active = self
+            .units
+            .invocations(&units)
+            .map_err(|e| err("systemd", e))?;
+        for ((id, mut files), active) in ids.into_iter().zip(listed).zip(active) {
             files.sort_by(|a, b| (a.modified, &a.path).cmp(&(b.modified, &b.path)));
             let is_live = |f: &RingFile| !f.claimed && active.as_ref() == Some(&f.run);
             let newest = files.iter().rposition(&is_live);
@@ -608,17 +600,12 @@ impl FirecrackerRuntime {
         }
     }
 
-    /// Snapshots whose drive is still on this host.
-    fn saved_drives(&self) -> Vec<(PathBuf, SnapshotManifest)> {
-        let list = |p: PathBuf| fs::read_dir(p).into_iter().flatten().flatten();
-        list(self.captures.join("forensics"))
-            .flat_map(|decoy| list(decoy.path()))
-            .filter_map(|g| {
-                let text = fs::read(g.path().join("manifest.json")).ok()?;
-                let m: SnapshotManifest = serde_json::from_slice(&text).ok()?;
-                (m.payload_ref.is_none()).then(|| (g.path(), m))
-            })
-            .collect()
+    /// Log a problem with a file the first time only.
+    fn tell_once(&self, path: &Path, what: &str) {
+        let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+        if told.insert(path.to_path_buf()) {
+            eprintln!("foiled-hostd: {} {what}", path.display());
+        }
     }
 
     /// A published decoy whose recording has ended for good is only a
@@ -675,8 +662,6 @@ impl FirecrackerRuntime {
             sha256,
             size,
             taken_at: now_ms(),
-            origin: self.origin(self.id(&r.decoy_id)?, r)?,
-            payload_ref: None,
         };
         let text = serde_json::to_vec_pretty(&manifest).map_err(|e| err("snapshot", e))?;
         let read_only = |path: &Path, mode| {
@@ -1023,70 +1008,40 @@ impl Runtime for FirecrackerRuntime {
             }
             match self.ring_origin(&id, &file) {
                 Some(origin) => out.push(Evidence {
-                    object: Object::Pcap,
                     origin,
                     taken_at: file.modified,
                     path: file.path,
                 }),
                 // Kept until it is the oldest: an operator can still read it.
-                None => {
-                    let mut told = self.unknown.lock().unwrap_or_else(|e| e.into_inner());
-                    if told.insert(file.path.clone()) {
-                        eprintln!(
-                            "foiled-hostd: {} belongs to no known decoy, so it is not uploaded",
-                            file.path.display()
-                        );
-                    }
-                }
+                None => self.tell_once(
+                    &file.path,
+                    "belongs to no known decoy, so it is not uploaded",
+                ),
             }
         }
-        out.extend(self.saved_drives().into_iter().map(|(dir, m)| Evidence {
-            path: dir.join(&m.file),
-            object: Object::Drive,
-            origin: m.origin,
-            taken_at: m.taken_at,
-        }));
         Ok(out)
     }
 
-    fn evidence_shipped(&self, item: &Evidence, payload_ref: &str) -> RtResult<()> {
-        if item.object == Object::Pcap {
-            fs::remove_file(&item.path).map_err(|e| err("shipped capture", e))?;
-            if let Some(id) = short_id(&item.origin.decoy_id) {
-                self.tidy_captures(id);
-            }
-            return Ok(());
+    fn evidence_shipped(&self, item: &Evidence) -> RtResult<()> {
+        fs::remove_file(&item.path).map_err(|e| err("shipped capture", e))?;
+        if let Some(id) = short_id(&item.origin.decoy_id) {
+            self.tidy_captures(id);
         }
-        // The manifest stays as the local record of where the drive went.
-        let (dir, mut m) = self
-            .saved_drives()
-            .into_iter()
-            .find(|(dir, m)| dir.join(&m.file) == item.path)
-            .ok_or_else(|| RuntimeError::new("no such snapshot"))?;
-        m.payload_ref = Some(payload_ref.to_string());
-        let text = serde_json::to_vec_pretty(&m).map_err(|e| err("encode", e))?;
-        let tmp = dir.join("manifest.tmp");
-        let done = || -> std::io::Result<()> {
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o750))?;
-            let _ = fs::remove_file(&tmp);
-            write_new(&tmp, &text)?;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o440))?;
-            fs::rename(&tmp, dir.join("manifest.json"))?;
-            fs::remove_file(&item.path)?;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o550))
-        };
-        done().map_err(|e| err("shipped snapshot", e))
+        Ok(())
     }
 
-    /// Only packet rings are pruned. Forensic drives are rare and wanted, and
-    /// a snapshot already refuses to start when the disk is low.
-    fn prune_evidence(&self, max_bytes: u64) -> RtResult<u64> {
+    /// Forensic drives are not touched: they are rare and wanted, and a
+    /// snapshot already refuses to start when the disk is low.
+    fn prune_evidence(&self, max_bytes: u64, in_use: &dyn Fn(&Path) -> bool) -> RtResult<u64> {
         let rings = self.finished_rings()?;
         let mut total: u64 = rings.iter().map(|(_, f)| f.size).sum();
         let mut gone = 0;
         for (id, f) in rings {
             if total <= max_bytes {
                 break;
+            }
+            if in_use(&f.path) {
+                continue;
             }
             fs::remove_file(&f.path).map_err(|e| err("prune", e))?;
             self.tidy_captures(&id);
@@ -1523,7 +1478,6 @@ mod tests {
         let ready = h.rt.evidence().unwrap();
         assert_eq!(ready.len(), 2, "both of generation 1, none of 2");
         for e in &ready {
-            assert_eq!(e.object, Object::Pcap);
             assert_eq!(
                 (e.origin.decoy_id.as_str(), e.origin.generation),
                 (DECOY, 1)
@@ -1531,13 +1485,12 @@ mod tests {
             assert_eq!(e.origin.guest_ip, "127.0.0.1");
         }
 
-        h.rt.evidence_shipped(&ready[0], "r2://b/t/d/_/network/x")
-            .unwrap();
+        h.rt.evidence_shipped(&ready[0]).unwrap();
         assert!(!ready[0].path.exists() && ready[1].path.exists());
         h.rt.destroy(DECOY).unwrap();
         settle(&h);
         for e in h.rt.evidence().unwrap() {
-            h.rt.evidence_shipped(&e, "r2://b/t/d/_/network/x").unwrap();
+            h.rt.evidence_shipped(&e).unwrap();
         }
         assert!(
             !h.dir.path().join("capture/0a1b2c3d").exists(),
@@ -1574,9 +1527,8 @@ mod tests {
         let reused = ring_file(&h, "00", 700, 0);
         let again = h.rt.evidence().unwrap();
         assert_eq!(again, ready, "the same file under the same name");
-        h.rt.evidence_shipped(&ready[0], "r2://b/t/d/_/network/x")
-            .unwrap();
-        assert_eq!(h.rt.prune_evidence(0).unwrap(), 0);
+        h.rt.evidence_shipped(&ready[0]).unwrap();
+        assert_eq!(h.rt.prune_evidence(0, &|_| false).unwrap(), 0);
         assert!(reused.exists() && open.exists(), "what is written to stays");
     }
 
@@ -1588,7 +1540,7 @@ mod tests {
         let full = ring_file(&h, "00", RING_FILE_FULL + 1, 60);
         let open = ring_file(&h, "01", 500, 3600);
         assert!(h.rt.evidence().unwrap().is_empty());
-        assert_eq!(h.rt.prune_evidence(0).unwrap(), 0);
+        assert_eq!(h.rt.prune_evidence(0, &|_| false).unwrap(), 0);
         assert!(full.exists() && open.exists());
     }
 
@@ -1643,6 +1595,35 @@ mod tests {
     }
 
     #[test]
+    fn a_file_being_uploaded_is_not_pruned() {
+        let h = host();
+        h.up(1);
+        h.rt.stop(DECOY).unwrap();
+        settle(&h);
+        let busy = h.rt.evidence().unwrap()[0].path.clone();
+        assert_eq!(h.rt.prune_evidence(0, &|p| p == busy).unwrap(), 0);
+        assert!(busy.exists());
+        assert_eq!(h.rt.prune_evidence(0, &|_| false).unwrap(), 500);
+    }
+
+    #[test]
+    fn a_guest_whose_capture_never_started_can_still_be_snapshotted() {
+        let h = host();
+        h.rt.create(&h.spec(DECOY, 1)).unwrap();
+        h.fail_on("start foiled-capture");
+        h.rt.start(DECOY).unwrap_err();
+        h.rt.stop(DECOY).unwrap();
+        h.rt.snapshot(DECOY, SnapshotKind::Forensic).unwrap();
+        let g1 = h
+            .dir
+            .path()
+            .join("capture/forensics")
+            .join(DECOY)
+            .join("g1");
+        fs::set_permissions(&g1, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
     fn a_ring_from_a_restarted_capture_is_still_attributed() {
         let h = host();
         h.up(1);
@@ -1677,31 +1658,28 @@ mod tests {
         h.up(1);
         h.rt.capture_flush(DECOY).unwrap();
         settle(&h);
-        assert_eq!(h.rt.prune_evidence(500).unwrap(), 0);
-        assert_eq!(h.rt.prune_evidence(499).unwrap(), 500);
-        assert_eq!(h.rt.prune_evidence(0).unwrap(), 0, "the open ring stays");
+        assert_eq!(h.rt.prune_evidence(500, &|_| false).unwrap(), 0);
+        assert_eq!(h.rt.prune_evidence(499, &|_| false).unwrap(), 500);
+        assert_eq!(
+            h.rt.prune_evidence(0, &|_| false).unwrap(),
+            0,
+            "the open ring stays"
+        );
 
         h.rt.stop(DECOY).unwrap();
         h.rt.snapshot(DECOY, SnapshotKind::Forensic).unwrap();
         settle(&h);
-        h.rt.prune_evidence(0).unwrap();
-        let left = h.rt.evidence().unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].object, Object::Drive);
-
-        // Once shipped, the manifest says where it went and the drive is gone.
-        h.rt.evidence_shipped(&left[0], "r2://b/t/d/_/filesystem/x")
-            .unwrap();
+        h.rt.prune_evidence(0, &|_| false).unwrap();
+        // The drive is neither pruned nor offered for upload.
         assert!(h.rt.evidence().unwrap().is_empty());
-        let dir = left[0].path.parent().unwrap();
-        let m: SnapshotManifest =
-            serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(m.payload_ref.as_deref(), Some("r2://b/t/d/_/filesystem/x"));
-        assert!(!left[0].path.exists());
-        // Snapshotting again does not bring the drive back.
-        h.rt.snapshot(DECOY, SnapshotKind::Forensic).unwrap();
-        assert!(h.rt.evidence().unwrap().is_empty());
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let g1 = h
+            .dir
+            .path()
+            .join("capture/forensics")
+            .join(DECOY)
+            .join("g1");
+        assert!(g1.join(WRITABLE).exists());
+        fs::set_permissions(&g1, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

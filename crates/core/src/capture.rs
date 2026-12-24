@@ -18,8 +18,8 @@ use crate::catalogue::DecoyKind;
 pub const MAX_EVENT_BYTES: usize = 16 * 1024;
 /// Largest batch accepted by one ingest request.
 pub const MAX_BATCH: usize = 100;
-/// Key in `data` that marks an envelope about a stored object (a packet
-/// capture, a forensic drive) rather than something an attacker did.
+/// Key in `data` that marks an envelope about a stored object, such as a
+/// packet capture, rather than something an attacker did.
 pub const EVIDENCE_OBJECT: &str = "evidence_object";
 /// How far in the future (clock skew) an event timestamp may be.
 pub const MAX_FUTURE_SKEW_MS: i64 = 5 * 60 * 1000;

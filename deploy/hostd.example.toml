@@ -45,9 +45,10 @@ poll_secs = 5
 # Boot plus the first health check. A decoy that takes longer has failed.
 start_timeout_secs = 120
 
-# Packet captures and the drives of compromised guests. They go straight to the
-# control plane's R2 bucket with a short-lived URL for each file; this host
-# holds no R2 credential. These are the defaults.
+# Packet captures. They go straight to the control plane's R2 bucket with a
+# short-lived URL for each file; this host holds no R2 credential. The drives of
+# compromised guests are never uploaded (docs/deploy/vps.md). These are the
+# defaults.
 [evidence]
 upload = true
 interval_secs = 60

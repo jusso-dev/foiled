@@ -66,11 +66,13 @@ ADR 0002 planned a host process under systemd for emulators and `runc` or gVisor
 
 ### Evidence upload
 
-Finished packet ring files and forensic drives go straight to R2 ([ADR 0005](0005-capture-layer.md), #41). `tcpdump` reuses its file names, so the agent first renames each full file out of its reach, and never touches one it may still be writing. Every minute it hashes what is finished, asks `POST /v0/uploads` for a URL, sends the file, puts a small envelope with the `payload_ref` in its event buffer, and deletes the local copy. The object key and the event id both come from the content, so a repeat after a crash changes nothing.
+Finished packet capture files go straight to R2 ([ADR 0005](0005-capture-layer.md), #41). `tcpdump` reuses its file names, so the agent first renames each full file out of its reach, and never touches one it may still be writing. Every minute it hashes what is finished, asks `POST /v0/uploads` for a URL, sends the file, puts a small envelope with the `payload_ref` in its event buffer, and deletes the local copy. The object key and the event id both come from the content, so a repeat after a crash changes nothing.
 
-The envelope is marked `evidence_object` in `data`. Its source is the guest's own address, so the control plane never treats it as an attacker: it joins the attempt that was active at the time and gives no indicator, state change or lookup.
+The envelope is marked `evidence_object` in `data`. Its source is the guest's own address, so the control plane never treats it as an attacker: the attempt that was active at the time gains the `payload_ref`, and nothing else changes.
 
-While uploads are off or failing, files stay on the host up to a cap, and the oldest packets go first. Drives are not pruned.
+While uploads are off or failing, files stay on the host up to a cap, and the oldest go first. The cap is enforced while an upload runs.
+
+**Forensic drives are not uploaded.** A whole guest drive is the most intrusive thing Foiled can hold. [Rotation](../rotation.md#forensic-snapshots) and [retention](../privacy-and-retention.md) give it a separate private bucket, 7 days, and an audited `forensics:read` scope, and the control plane has none of those yet. Until it does, drives stay on the sandbox host, readable only by `foiled-agent` and root. Nothing deletes them: an operator copies what is needed and removes the rest within the retention period.
 
 ### Limits
 

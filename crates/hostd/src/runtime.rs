@@ -4,7 +4,7 @@
 //! calls for tests and dry runs (`sandbox_runtime = "fake"`).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use foiled_core::agent::{DeadlineStop, DecoyParams, FailureCode, SandboxRuntime};
@@ -187,17 +187,18 @@ pub trait Runtime: Send + Sync {
     fn guests(&self) -> RtResult<Vec<Guest>> {
         Ok(Vec::new())
     }
-    /// Finished recordings and drives that can be shipped, oldest first.
+    /// Finished packet captures that can be shipped, oldest first.
     fn evidence(&self) -> RtResult<Vec<Evidence>> {
         Ok(Vec::new())
     }
     /// `item` is stored in the evidence bucket: delete the local copy.
-    fn evidence_shipped(&self, _item: &Evidence, _payload_ref: &str) -> RtResult<()> {
+    fn evidence_shipped(&self, _item: &Evidence) -> RtResult<()> {
         Ok(())
     }
     /// Delete the oldest finished recordings until what is left fits in
-    /// `max_bytes`. Returns how many bytes went.
-    fn prune_evidence(&self, _max_bytes: u64) -> RtResult<u64> {
+    /// `max_bytes`, passing over any that `in_use` names. Returns how many
+    /// bytes went.
+    fn prune_evidence(&self, _max_bytes: u64, _in_use: &dyn Fn(&Path) -> bool) -> RtResult<u64> {
         Ok(0)
     }
 

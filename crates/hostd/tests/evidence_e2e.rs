@@ -21,7 +21,7 @@ use foiled_core::catalogue::DecoyKind;
 use foiled_core::sigv4::Credentials;
 use foiled_hostd::buffer::OfflineBuffer;
 use foiled_hostd::client::{ClientError, ControlPlane};
-use foiled_hostd::evidence::{Evidence, Object, Origin, Shipper};
+use foiled_hostd::evidence::{Evidence, Origin, Shipper};
 use foiled_hostd::runtime::{
     DecoySpec, ExecMeta, FakeRuntime, RtResult, Runtime, RuntimeError, SnapshotKind,
 };
@@ -99,7 +99,6 @@ async fn edge(req: Request, next: Next) -> Response {
 struct Finished {
     inner: FakeRuntime,
     items: Mutex<Vec<Evidence>>,
-    shipped: Mutex<Vec<String>>,
     /// Pretend the local copy cannot be deleted.
     stuck: Mutex<bool>,
 }
@@ -129,12 +128,11 @@ impl Runtime for Finished {
     fn evidence(&self) -> RtResult<Vec<Evidence>> {
         Ok(self.items.lock().unwrap().clone())
     }
-    fn evidence_shipped(&self, item: &Evidence, payload_ref: &str) -> RtResult<()> {
+    fn evidence_shipped(&self, item: &Evidence) -> RtResult<()> {
         if *self.stuck.lock().unwrap() {
             return Err(RuntimeError::new("read-only file system"));
         }
         self.items.lock().unwrap().retain(|i| i != item);
-        self.shipped.lock().unwrap().push(payload_ref.into());
         Ok(())
     }
 }
@@ -229,7 +227,6 @@ impl Lab {
         std::fs::write(&path, bytes).unwrap();
         Evidence {
             path,
-            object: Object::Pcap,
             origin: Origin {
                 decoy_id: decoy.into(),
                 generation: 1,
@@ -245,7 +242,6 @@ impl Lab {
         let rt = Arc::new(Finished {
             inner: FakeRuntime::default(),
             items: Mutex::new(items),
-            shipped: Mutex::default(),
             stuck: Mutex::new(false),
         });
         let open = || OfflineBuffer::open(self.dir.join("buffer"), 1 << 30).unwrap();
@@ -289,10 +285,7 @@ async fn a_capture_goes_to_the_bucket_and_only_a_reference_to_the_api() {
         assert!(!headers.contains_key("authorization"));
     }
     let reference = format!("r2://foiled-evidence/{key}");
-    assert_eq!(
-        rt.shipped.lock().unwrap().as_slice(),
-        std::slice::from_ref(&reference)
-    );
+    assert!(rt.items.lock().unwrap().is_empty());
 
     // The API accepts the envelope, and nobody mistakes the guest for an
     // attacker.

@@ -74,7 +74,7 @@ The object key is everything after the bucket. Every segment is checked (no `..`
 
 ### Local buffer and disk caps
 
-On the host, events go through the agent's event buffer, and packet rings and forensic drives through `/var/lib/foiled/capture`. Files are uploaded, then deleted once stored. Default caps: a pcap ring of 20 x 100 MB per run, and 20 GiB of captures waiting for upload, oldest deleted first ([ADR 0012](0012-firecracker-runtime-as-built.md#evidence-upload)). Edge sensors use the same layout with the offline buffer rules in #31.
+On the host, events go through the agent's event buffer, and packet rings through `/var/lib/foiled/capture`. Finished files are uploaded, then deleted once stored. Forensic drives stay on the host. Default caps: a pcap ring of 20 x 100 MB per run, and 20 GiB of captures waiting for upload, oldest deleted first ([ADR 0012](0012-firecracker-runtime-as-built.md#evidence-upload)). Edge sensors use the same layout with the offline buffer rules in #31.
 
 ### Retention
 

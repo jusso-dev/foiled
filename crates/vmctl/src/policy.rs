@@ -120,8 +120,7 @@ fn default_net_mbit() -> u32 {
 /// The unit's `MemoryMax` leaves room for this much guest memory plus the
 /// VMM's own overhead.
 pub const MAX_MEM_MIB: u32 = 2048;
-/// A forensic copy has to fit in one 5 GiB upload.
-pub const MAX_DISK_MIB: u32 = 4096;
+pub const MAX_DISK_MIB: u32 = 8192;
 
 pub fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
