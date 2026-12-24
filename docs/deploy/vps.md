@@ -191,7 +191,7 @@ These are the defaults for the MVP. #9 owns the final numbers.
 
 | Cap | Default | Enforced by |
 | --- | --- | --- |
-| Ring | 20 files of 100 MB each, about 2 GB, for each run of a decoy's capture. The oldest file is overwritten when the ring wraps. | `tcpdump -C 100 -W 20` in `foiled-capture@.service` |
+| Ring | 20 files of 100 MB each, about 2 GB, for each run of a decoy's capture. The agent takes full files out of the ring every minute, so it only overwrites one if a decoy fills all 20 before that. | `tcpdump -C 100 -W 20` in `foiled-capture@.service` |
 | Snap length | Full packets by default. Set a short snap length (for example `-s 256`) for header-only capture where #16 minimisation calls for it. | `foiled-capture@.service` |
 | Upload and delete | Finished ring files and forensic drives go to R2 and are deleted here once stored. Local copies are a staging area, not an archive. A drive's manifest stays, with its `payload_ref`. R2 retention follows #16 (pcaps 14 days by default). | `foiled-hostd`, `[evidence]` in `hostd.toml` |
 | Total kept | 20 GiB of packet captures waiting for upload. Over it, the oldest finished files are deleted and the agent logs how much was lost. Raise it to fit the volume if uploads can be down for long. | `evidence.max_bytes` in `hostd.toml` |

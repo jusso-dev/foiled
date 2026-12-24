@@ -23,7 +23,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::buffer::SharedBuffer;
-use crate::client::{ClientError, ControlPlane, UploadRequest};
+use crate::client::{ClientError, ControlPlane, StoredObject, UploadRequest};
 use crate::runtime::Runtime;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -97,7 +97,8 @@ pub struct Origin {
     pub guest_ip: String,
 }
 
-/// One finished file, ready to ship. Nothing writes to it any more.
+/// One finished file, ready to ship. Nothing writes to it any more, and its
+/// path is never used for anything else.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Evidence {
     pub path: PathBuf,
@@ -121,7 +122,7 @@ fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {
     }
 }
 
-fn envelope(e: &Evidence, sha256: &str, size: u64, payload_ref: String) -> CaptureEvent {
+fn envelope(e: &Evidence, sha256: &str, size: u64, stored: &StoredObject) -> CaptureEvent {
     let mut data = Map::new();
     data.insert(EVIDENCE_OBJECT.into(), Value::from(e.object.as_str()));
     data.insert("size".into(), Value::from(size));
@@ -131,7 +132,7 @@ fn envelope(e: &Evidence, sha256: &str, size: u64, payload_ref: String) -> Captu
     CaptureEvent {
         multiple_senders: false,
         event_id: hex::encode(&id[..16]),
-        ts: e.taken_at,
+        ts: e.taken_at.min(stored.latest_ts),
         decoy_id: e.origin.decoy_id.clone(),
         catalogue_id: e.origin.catalogue_id.clone(),
         decoy_kind: e.origin.decoy_kind,
@@ -143,7 +144,7 @@ fn envelope(e: &Evidence, sha256: &str, size: u64, payload_ref: String) -> Captu
             port: None,
         },
         dst: None,
-        payload_ref: Some(payload_ref),
+        payload_ref: Some(stored.payload_ref.clone()),
         attempt_id: None,
         source: None,
         tenant_id: None,
@@ -161,6 +162,10 @@ pub struct Shipper {
     /// Hashes of files still waiting. They no longer change, and an outage
     /// must not mean reading gigabytes again every minute.
     hashed: HashMap<PathBuf, (String, u64)>,
+    /// In the bucket, with the envelope still to be buffered (`false`) or
+    /// only the local copy still to be deleted (`true`). What has worked is
+    /// not done again.
+    stored: HashMap<PathBuf, (StoredObject, bool)>,
 }
 
 impl Shipper {
@@ -170,6 +175,7 @@ impl Shipper {
             buffer,
             refused: HashSet::new(),
             hashed: HashMap::new(),
+            stored: HashMap::new(),
         }
     }
 
@@ -184,6 +190,7 @@ impl Shipper {
             .map_err(|e| local(e.to_string()))?;
         self.refused.retain(|p| p.exists());
         self.hashed.retain(|p, _| p.exists());
+        self.stored.retain(|p, _| p.exists());
         let mut sent = 0;
         for item in ready {
             if self.refused.contains(&item.path) {
@@ -209,33 +216,52 @@ impl Shipper {
                     }
                 }
             };
-            let request = UploadRequest {
-                decoy_id: item.origin.decoy_id.clone(),
-                channel: item.object.channel(),
-                sha256: sha256.clone(),
-                size,
-            };
-            let payload_ref = match cp.upload(&request, &item.path).await {
-                Ok(r) => r,
-                Err(e @ ClientError::Refused(..)) if !e.is_identity_problem() => {
-                    eprintln!(
-                        "foiled-hostd: evidence {} refused, kept on this host: {e}",
-                        item.path.display()
-                    );
-                    self.refused.insert(item.path.clone());
-                    continue;
+            let (stored, reported) = match self.stored.get(&item.path) {
+                Some(known) => known.clone(),
+                None => {
+                    let request = UploadRequest {
+                        decoy_id: item.origin.decoy_id.clone(),
+                        channel: item.object.channel(),
+                        sha256: sha256.clone(),
+                        size,
+                    };
+                    match cp.upload(&request, &item.path).await {
+                        Ok(stored) => (stored, false),
+                        Err(e @ ClientError::Refused(..)) if !e.is_identity_problem() => {
+                            eprintln!(
+                                "foiled-hostd: evidence {} refused, kept on this host: {e}",
+                                item.path.display()
+                            );
+                            self.refused.insert(item.path.clone());
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
-                Err(e) => return Err(e),
             };
-            // Durable in the event buffer before the local copy goes.
-            self.buffer
-                .push(&envelope(&item, &sha256, size, payload_ref.clone()))
-                .map_err(|e| local(e.to_string()))?;
-            let rt = self.runtime.clone();
-            tokio::task::spawn_blocking(move || rt.evidence_shipped(&item, &payload_ref))
-                .await
-                .map_err(|e| local(e.to_string()))?
-                .map_err(|e| local(e.to_string()))?;
+            self.stored
+                .insert(item.path.clone(), (stored.clone(), reported));
+            if !reported {
+                // Durable in the event buffer before the local copy goes.
+                self.buffer
+                    .push(&envelope(&item, &sha256, size, &stored))
+                    .map_err(|e| local(e.to_string()))?;
+                self.stored
+                    .insert(item.path.clone(), (stored.clone(), true));
+            }
+            let (rt, done) = (self.runtime.clone(), item.clone());
+            let deleted = tokio::task::spawn_blocking(move || {
+                rt.evidence_shipped(&done, &stored.payload_ref)
+            })
+            .await
+            .map_err(|e| local(e.to_string()))?;
+            if let Err(e) = deleted {
+                eprintln!(
+                    "foiled-hostd: evidence {} is stored but not deleted here: {e}",
+                    item.path.display()
+                );
+                continue;
+            }
             sent += 1;
         }
         Ok(sent)
@@ -251,13 +277,26 @@ pub async fn run(
 ) {
     let mut tick = tokio::time::interval(Duration::from_secs(cfg.interval_secs.max(1)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (mut failures, mut skip) = (0u32, 0u32);
     loop {
         tick.tick().await;
-        if cfg.upload {
+        if cfg.upload && skip > 0 {
+            skip -= 1;
+        } else if cfg.upload {
             // Always the current certificate: it is renewed while we run.
             let current = cp.borrow().clone();
-            if let Err(e) = shipper.ship(&current).await {
-                eprintln!("foiled-hostd: evidence stays on this host for now: {e}");
+            match shipper.ship(&current).await {
+                Ok(_) => failures = 0,
+                Err(e) => {
+                    // Each try can send a whole file. Back off to one in 64
+                    // rounds, about an hour at the default interval.
+                    skip = (1 << failures.min(6)) - 1;
+                    failures += 1;
+                    eprintln!(
+                        "foiled-hostd: evidence stays on this host, next try in {} rounds: {e}",
+                        skip + 1
+                    );
+                }
             }
         }
         let (rt, max) = (shipper.runtime.clone(), cfg.max_bytes);

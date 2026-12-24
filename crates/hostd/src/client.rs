@@ -84,6 +84,17 @@ pub struct UploadGrant {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub payload_ref: String,
+    /// Unix ms by the control plane's clock.
+    pub expires_at: i64,
+}
+
+/// One object in the evidence bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredObject {
+    pub payload_ref: String,
+    /// The latest time ingest will accept for an envelope about it. A host
+    /// clock that runs ahead must not cost the only reference to the object.
+    pub latest_ts: i64,
 }
 
 #[derive(Deserialize)]
@@ -199,13 +210,12 @@ impl ControlPlane {
             .map_err(|e| ClientError::Unavailable(e.to_string()))
     }
 
-    /// Store `file` in the evidence bucket and return its `payload_ref`. The
-    /// bytes go straight to the bucket, without this host's certificate.
+    /// Store `file` in the evidence bucket. The bytes go straight to the bucket, without this host's certificate.
     pub async fn upload(
         &self,
         request: &UploadRequest,
         file: &std::path::Path,
-    ) -> Result<String, ClientError> {
+    ) -> Result<StoredObject, ClientError> {
         let grant: UploadGrant = self
             .post("/v0/uploads", request)
             .await?
@@ -236,7 +246,10 @@ impl ControlPlane {
             .map_err(|e| unavailable(e.without_url().to_string()))?;
         let status = res.status();
         if status.is_success() {
-            Ok(grant.payload_ref)
+            Ok(StoredObject {
+                payload_ref: grant.payload_ref,
+                latest_ts: grant.expires_at,
+            })
         } else if status.is_client_error() && status.as_u16() != 429 {
             // About this object (a checksum, a size), unless it is a 403:
             // that is the credentials, and no other object would fare better.

@@ -22,7 +22,9 @@ use foiled_core::sigv4::Credentials;
 use foiled_hostd::buffer::OfflineBuffer;
 use foiled_hostd::client::{ClientError, ControlPlane};
 use foiled_hostd::evidence::{Evidence, Object, Origin, Shipper};
-use foiled_hostd::runtime::{DecoySpec, ExecMeta, FakeRuntime, RtResult, Runtime, SnapshotKind};
+use foiled_hostd::runtime::{
+    DecoySpec, ExecMeta, FakeRuntime, RtResult, Runtime, RuntimeError, SnapshotKind,
+};
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
@@ -98,6 +100,8 @@ struct Finished {
     inner: FakeRuntime,
     items: Mutex<Vec<Evidence>>,
     shipped: Mutex<Vec<String>>,
+    /// Pretend the local copy cannot be deleted.
+    stuck: Mutex<bool>,
 }
 
 impl Runtime for Finished {
@@ -126,6 +130,9 @@ impl Runtime for Finished {
         Ok(self.items.lock().unwrap().clone())
     }
     fn evidence_shipped(&self, item: &Evidence, payload_ref: &str) -> RtResult<()> {
+        if *self.stuck.lock().unwrap() {
+            return Err(RuntimeError::new("read-only file system"));
+        }
         self.items.lock().unwrap().retain(|i| i != item);
         self.shipped.lock().unwrap().push(payload_ref.into());
         Ok(())
@@ -239,6 +246,7 @@ impl Lab {
             inner: FakeRuntime::default(),
             items: Mutex::new(items),
             shipped: Mutex::default(),
+            stuck: Mutex::new(false),
         });
         let open = || OfflineBuffer::open(self.dir.join("buffer"), 1 << 30).unwrap();
         (Shipper::new(rt.clone(), open().into()), rt, open())
@@ -328,6 +336,39 @@ async fn nothing_is_lost_while_the_bucket_or_uploads_are_off() {
     assert!(buffer.peek(1).unwrap().is_empty());
     *lab.bucket.down.lock().unwrap() = false;
     assert_eq!(shipper.ship(&lab.cp).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_deleted_is_not_sent_or_reported_twice() {
+    let lab = lab(true).await;
+    let a = lab.item(&lab.decoy, "a.pcap", b"first");
+    let b = lab.item(&lab.decoy, "b.pcap", b"second");
+    let (mut shipper, rt, buffer) = lab.shipper(vec![a, b]);
+    *rt.stuck.lock().unwrap() = true;
+    for _ in 0..3 {
+        assert_eq!(shipper.ship(&lab.cp).await.unwrap(), 0);
+    }
+    assert_eq!(
+        lab.bucket.stored.lock().unwrap().len(),
+        2,
+        "both, once each"
+    );
+    assert_eq!(buffer.peek(10).unwrap().len(), 2);
+    *rt.stuck.lock().unwrap() = false;
+    assert_eq!(shipper.ship(&lab.cp).await.unwrap(), 2);
+    assert_eq!(lab.bucket.stored.lock().unwrap().len(), 2);
+    assert_eq!(buffer.peek(10).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_host_clock_that_runs_ahead_does_not_cost_the_reference() {
+    let lab = lab(true).await;
+    let mut item = lab.item(&lab.decoy, "a.pcap", b"packets");
+    item.taken_at += 3_600_000;
+    let (mut shipper, _, buffer) = lab.shipper(vec![item]);
+    assert_eq!(shipper.ship(&lab.cp).await.unwrap(), 1);
+    // Ingest refuses an envelope from the future.
+    lab.cp.send_events(&buffer.peek(10).unwrap()).await.unwrap();
 }
 
 #[tokio::test]

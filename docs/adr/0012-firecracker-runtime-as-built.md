@@ -66,7 +66,7 @@ ADR 0002 planned a host process under systemd for emulators and `runc` or gVisor
 
 ### Evidence upload
 
-Finished packet ring files and forensic drives go straight to R2 ([ADR 0005](0005-capture-layer.md), #41). Every minute the agent hashes what nothing writes to any more, asks `POST /v0/uploads` for a URL, sends the file, puts a small envelope with the `payload_ref` in its event buffer, and deletes the local copy. The object key and the event id both come from the content, so a repeat after a crash changes nothing.
+Finished packet ring files and forensic drives go straight to R2 ([ADR 0005](0005-capture-layer.md), #41). `tcpdump` reuses its file names, so the agent first renames each full file out of its reach, and never touches one it may still be writing. Every minute it hashes what is finished, asks `POST /v0/uploads` for a URL, sends the file, puts a small envelope with the `payload_ref` in its event buffer, and deletes the local copy. The object key and the event id both come from the content, so a repeat after a crash changes nothing.
 
 The envelope is marked `evidence_object` in `data`. Its source is the guest's own address, so the control plane never treats it as an attacker: it joins the attempt that was active at the time and gives no indicator, state change or lookup.
 
