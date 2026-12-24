@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::docker::exec_deadline;
+use crate::evidence::{Evidence, Origin};
 use crate::runtime::{
     DeadlineLog, DecoySpec, ExecMeta, Feed, Guest, RtResult, Runtime, RuntimeError, SnapshotKind,
     now_ms,
@@ -179,6 +180,34 @@ pub struct SnapshotManifest {
     pub taken_at: i64,
 }
 
+/// Written next to a packet ring: `ring-<run>.json`. Outlives the decoy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RingInfo {
+    origin: Origin,
+    started_at: i64,
+}
+
+/// One file of a packet ring.
+struct RingFile {
+    path: PathBuf,
+    /// The capture unit's invocation id, from the file name.
+    run: String,
+    size: u64,
+    modified: i64,
+    /// Already renamed out of `tcpdump`'s reach (`claim`).
+    claimed: bool,
+}
+
+/// Next to a retired drive whose snapshot has not succeeded. Destroying the decoy leaves
+/// that drive alone. An operator who has dealt with it deletes both files.
+const ONLY_COPY: &str = "KEEP";
+
+/// A pcap file with a header and no packets.
+const EMPTY_PCAP: u64 = 24;
+
+/// `tcpdump -C 100` moves to the next file once this one is larger.
+const RING_FILE_FULL: u64 = 100_000_000;
+
 pub struct FirecrackerRuntime {
     cfg: FirecrackerConfig,
     host_id: String,
@@ -190,9 +219,8 @@ pub struct FirecrackerRuntime {
     deadlines: DeadlineLog,
     /// One lock per decoy: a slow start must not delay another's freeze.
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// Drives whose snapshot failed. They are the only copy, so destroying
-    /// the decoy leaves them where they are.
-    unsaved: Mutex<HashSet<PathBuf>>,
+    /// Files with a problem that has been logged.
+    told: Mutex<HashSet<PathBuf>>,
 }
 
 fn err(what: &str, e: impl std::fmt::Display) -> RuntimeError {
@@ -237,6 +265,26 @@ fn copy_sparse(from: &Path, to: &Path) -> std::io::Result<(String, u64)> {
     Ok((hex::encode(hash.finalize()), size))
 }
 
+/// Take a full ring file from a running `tcpdump` under a name it never uses.
+/// `None` if `tcpdump` got to the file first and is writing to it again.
+fn claim(f: RingFile) -> Option<RingFile> {
+    let mut name = f.path.as_os_str().to_owned();
+    name.push(format!(".{}", f.modified));
+    let to = PathBuf::from(name);
+    fs::rename(&f.path, &to).ok()?;
+    // `tcpdump` empties a file as it opens it. A rename does not disturb the
+    // writer, so putting the name back is safe.
+    if fs::metadata(&to).ok()?.len() <= RING_FILE_FULL {
+        let _ = fs::rename(&to, &f.path);
+        return None;
+    }
+    Some(RingFile {
+        path: to,
+        claimed: true,
+        ..f
+    })
+}
+
 impl FirecrackerRuntime {
     pub fn new(cfg: FirecrackerConfig, host_id: String, state_dir: &Path) -> Self {
         let units = Systemctl {
@@ -261,7 +309,7 @@ impl FirecrackerRuntime {
             running: Mutex::default(),
             deadlines: DeadlineLog::default(),
             locks: Mutex::default(),
-            unsaved: Mutex::default(),
+            told: Mutex::default(),
         }
     }
 
@@ -386,8 +434,6 @@ impl FirecrackerRuntime {
     /// systemd calls capture started before `tcpdump` has opened its file, so
     /// wait for proof: the health check's own packets, on disk.
     fn wait_recording(&self, id: &str) -> RtResult<()> {
-        /// A pcap file with a header and no packets.
-        const EMPTY: u64 = 24;
         let dir = self.captures.join(id);
         for _ in 0..50 {
             let Some(run) = self
@@ -397,19 +443,169 @@ impl FirecrackerRuntime {
             else {
                 return Err(RuntimeError::new("packet capture ended as it started"));
             };
-            let mine = format!("ring-{run}.");
+            // Not just `ring-<run>.`: the note about the ring is there too.
+            let mine = format!("ring-{run}.pcap");
             let recording = fs::read_dir(&dir)
                 .into_iter()
                 .flatten()
                 .flatten()
                 .filter(|f| f.file_name().to_string_lossy().starts_with(&mine))
-                .any(|f| f.metadata().is_ok_and(|m| m.len() > EMPTY));
+                .any(|f| f.metadata().is_ok_and(|m| m.len() > EMPTY_PCAP));
             if recording {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
         Err(RuntimeError::new("packet capture is not recording"))
+    }
+
+    /// Note whose packets a ring holds, for when the decoy is gone.
+    fn describe_ring(&self, id: &str, run: &str, r: &Record) -> RtResult<()> {
+        let info = RingInfo {
+            origin: self.origin(id, r)?,
+            started_at: now_ms(),
+        };
+        let dir = self.captures.join(id);
+        // `tcpdump`'s unit makes it as well, but may not have got there yet.
+        fs::create_dir_all(&dir).map_err(|e| err("packet ring", e))?;
+        let path = dir.join(format!("ring-{run}.json"));
+        let text = serde_json::to_vec(&info).map_err(|e| err("encode", e))?;
+        match write_new(&path, &text) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(err("packet ring", e)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Only while the VM runs: its address is in the state root keeps for it.
+    fn origin(&self, id: &str, r: &Record) -> RtResult<Origin> {
+        let vm: VmState = fs::read(self.layout.state(id))
+            .map_err(|e| err("VM state", e))
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| err("VM state", e)))?;
+        Ok(Origin {
+            decoy_id: r.decoy_id.clone(),
+            generation: r.params.generation,
+            catalogue_id: r.params.catalogue_id.clone(),
+            decoy_kind: r.params.decoy_kind,
+            guest_ip: vm.guest_v4.to_string(),
+        })
+    }
+
+    /// Every ring file on the capture volume that nothing writes to any
+    /// more, oldest first, and the short ids they are filed under.
+    ///
+    /// `tcpdump` reuses its 20 names. So a finished file of a run that is
+    /// still going is renamed before anyone hashes, uploads or deletes it:
+    /// what is returned here can never turn into a file being written.
+    fn finished_rings(&self) -> RtResult<Vec<(String, RingFile)>> {
+        let mut out = Vec::new();
+        let dirs = fs::read_dir(&self.captures).into_iter().flatten().flatten();
+        let ids: Vec<String> = dirs
+            .filter_map(|d| d.file_name().into_string().ok())
+            .filter(|n| is_short_id(n))
+            .collect();
+        let list = |id: &String| -> Vec<RingFile> {
+            fs::read_dir(self.captures.join(id))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|f| {
+                    let name = f.file_name().into_string().ok()?;
+                    let (run, rest) = name.strip_prefix("ring-")?.split_once(".pcap")?;
+                    let m = f.metadata().ok()?;
+                    Some(RingFile {
+                        path: f.path(),
+                        run: run.to_string(),
+                        size: m.len(),
+                        modified: m.mtime() * 1000 + m.mtime_nsec() / 1_000_000,
+                        claimed: rest.contains('.'),
+                    })
+                })
+                .collect()
+        };
+        // Listed before asking which runs are active: a run that is not
+        // active any more cannot write to a file that is already listed, and
+        // the files of a run that starts later are not in the list.
+        let listed: Vec<Vec<RingFile>> = ids.iter().map(list).collect();
+        let units: Vec<String> = ids.iter().map(|id| capture(id)).collect();
+        let active = self
+            .units
+            .invocations(&units)
+            .map_err(|e| err("systemd", e))?;
+        for ((id, mut files), active) in ids.into_iter().zip(listed).zip(active) {
+            files.sort_by(|a, b| (a.modified, &a.path).cmp(&(b.modified, &b.path)));
+            let is_live = |f: &RingFile| !f.claimed && active.as_ref() == Some(&f.run);
+            let newest = files.iter().rposition(&is_live);
+            let old = now_ms() - 5_000;
+            for (i, f) in files.into_iter().enumerate() {
+                let f = if is_live(&f) {
+                    // Newest is not enough by itself: a clock set back makes
+                    // the open file look old. A file `tcpdump` has left is
+                    // always over the limit.
+                    if Some(i) == newest || f.size <= RING_FILE_FULL {
+                        continue;
+                    }
+                    match claim(f) {
+                        Some(f) => f,
+                        None => continue,
+                    }
+                } else if f.claimed || f.modified < old {
+                    f
+                } else {
+                    continue;
+                };
+                out.push((id.clone(), f));
+            }
+        }
+        out.sort_by_key(|(_, f)| f.modified);
+        Ok(out)
+    }
+
+    /// Whose packets a ring holds. systemd may have restarted the capture
+    /// under a new name since, so fall back to the last one described before
+    /// this file was written.
+    fn ring_origin(&self, id: &str, file: &RingFile) -> Option<Origin> {
+        let read =
+            |p: &Path| -> Option<RingInfo> { serde_json::from_slice(&fs::read(p).ok()?).ok() };
+        let dir = self.captures.join(id);
+        if let Some(info) = read(&dir.join(format!("ring-{}.json", file.run))) {
+            return Some(info.origin);
+        }
+        fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter(|f| f.file_name().to_string_lossy().ends_with(".json"))
+            .filter_map(|f| read(&f.path()))
+            .filter(|i| i.started_at <= file.modified)
+            .max_by_key(|i| i.started_at)
+            .map(|i| i.origin)
+    }
+
+    /// Drop the notes of rings that are gone, and directories left empty.
+    fn tidy_captures(&self, id: &str) {
+        let dir = self.captures.join(id);
+        let names: Vec<String> = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|f| f.file_name().into_string().ok())
+            .collect();
+        // Any ring still here may need any note (`ring_origin`).
+        if names.iter().all(|n| n.ends_with(".json"))
+            && matches!(self.units.invocation(&capture(id)), Ok(None))
+        {
+            for n in names {
+                let _ = fs::remove_file(dir.join(n));
+            }
+            let _ = fs::remove_dir(dir);
+        }
+    }
+
+    /// Log a problem with a file the first time only.
+    fn tell_once(&self, path: &Path, what: &str) {
+        let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+        if told.insert(path.to_path_buf()) {
+            eprintln!("foiled-hostd: {} {what}", path.display());
+        }
     }
 
     /// A published decoy whose recording has ended for good is only a
@@ -483,7 +679,7 @@ impl FirecrackerRuntime {
     }
 
     /// Writable drives of this decoy's stopped generations.
-    fn evidence(&self, id: &str) -> Vec<PathBuf> {
+    fn retired_drives(&self, id: &str) -> Vec<PathBuf> {
         let base = self.layout.jail_base.join("evidence");
         let mine = format!("{id}-g");
         fs::read_dir(base)
@@ -606,6 +802,12 @@ impl Runtime for FirecrackerRuntime {
                 RuntimeError::new("VM ended before it was healthy")
             });
         }
+        // Before the health check: a guest that fails it leaves packets too.
+        match self.units.invocation(&capture(id)) {
+            Ok(Some(ring)) => self.describe_ring(id, &ring, &record)?,
+            Ok(None) => return Err(RuntimeError::new("packet capture ended as it started")),
+            Err(e) => return Err(err("systemd", e)),
+        }
         self.wait_healthy(id, &run, &record)?;
         self.wait_recording(id)?;
         self.units
@@ -633,10 +835,9 @@ impl Runtime for FirecrackerRuntime {
         let id = self.id(decoy_id)?;
         let lock = self.lock_for(id);
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
-        for dir in self.evidence(id) {
+        for dir in self.retired_drives(id) {
             let drive = dir.join(WRITABLE);
-            if unsaved.contains(&drive) {
+            if dir.join(ONLY_COPY).exists() {
                 eprintln!(
                     "foiled-hostd: {} is the only copy and stays",
                     drive.display()
@@ -674,18 +875,22 @@ impl Runtime for FirecrackerRuntime {
             ));
         }
         let from = self.layout.evidence(id, r.params.generation).join(WRITABLE);
-        let saved = self.save_drive(&r, &from);
-        let mut unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
-        match saved {
+        // Marked before the copy starts, so that an agent that dies half way
+        // leaves a drive nobody wipes.
+        let keep = from.with_file_name(ONLY_COPY);
+        if from.exists() {
+            fs::write(&keep, "no forensic copy of this drive has been made\n")
+                .map_err(|e| err("mark drive", e))?;
+        }
+        match self.save_drive(&r, &from) {
             Ok(()) => {
-                unsaved.remove(&from);
+                let _ = fs::remove_file(&keep);
                 Ok(format!("{id}-g{}", r.params.generation))
             }
-            Err(e) if from.exists() => {
-                let e = RuntimeError::new(format!("{e}; the drive stays at {}", from.display()));
-                unsaved.insert(from);
-                Err(e)
-            }
+            Err(e) if from.exists() => Err(RuntimeError::new(format!(
+                "{e}; the drive stays at {}",
+                from.display()
+            ))),
             Err(e) => Err(e),
         }
     }
@@ -699,10 +904,18 @@ impl Runtime for FirecrackerRuntime {
         if self.invocation(id)?.is_none() {
             return Ok(());
         }
+        let record = self
+            .own_record(decoy_id)?
+            .ok_or_else(|| RuntimeError::new("no such decoy on this host"))?;
         self.units
             .stop(&capture(id))
             .and_then(|()| self.units.start(&capture(id)))
-            .map_err(|e| err("packet capture", e))
+            .map_err(|e| err("packet capture", e))?;
+        match self.units.invocation(&capture(id)) {
+            Ok(Some(run)) => self.describe_ring(id, &run, &record),
+            Ok(None) => Err(RuntimeError::new("packet capture ended as it started")),
+            Err(e) => Err(err("systemd", e)),
+        }
     }
 
     fn guests(&self) -> RtResult<Vec<Guest>> {
@@ -785,6 +998,62 @@ impl Runtime for FirecrackerRuntime {
         Ok(())
     }
 
+    fn evidence(&self) -> RtResult<Vec<Evidence>> {
+        let mut out = Vec::new();
+        for (id, file) in self.finished_rings()? {
+            if file.size <= EMPTY_PCAP {
+                let _ = fs::remove_file(&file.path);
+                self.tidy_captures(&id);
+                continue;
+            }
+            match self.ring_origin(&id, &file) {
+                Some(origin) => out.push(Evidence {
+                    origin,
+                    taken_at: file.modified,
+                    path: file.path,
+                }),
+                // Kept until it is the oldest: an operator can still read it.
+                None => self.tell_once(
+                    &file.path,
+                    "belongs to no known decoy, so it is not uploaded",
+                ),
+            }
+        }
+        Ok(out)
+    }
+
+    fn evidence_shipped(&self, item: &Evidence) -> RtResult<()> {
+        fs::remove_file(&item.path).map_err(|e| err("shipped capture", e))?;
+        if let Some(id) = short_id(&item.origin.decoy_id) {
+            self.tidy_captures(id);
+        }
+        Ok(())
+    }
+
+    /// Forensic drives are not touched: they are rare and wanted, and a
+    /// snapshot already refuses to start when the disk is low.
+    fn prune_evidence(
+        &self,
+        max_bytes: u64,
+        remove: &dyn Fn(&Path) -> std::io::Result<bool>,
+    ) -> RtResult<u64> {
+        let rings = self.finished_rings()?;
+        let mut total: u64 = rings.iter().map(|(_, f)| f.size).sum();
+        let mut gone = 0;
+        for (id, f) in rings {
+            if total <= max_bytes {
+                break;
+            }
+            if !remove(&f.path).map_err(|e| err("prune", e))? {
+                continue;
+            }
+            self.tidy_captures(&id);
+            total -= f.size;
+            gone += f.size;
+        }
+        Ok(gone)
+    }
+
     fn feed(&self, guest: &Guest) -> Option<Feed> {
         let id = short_id(&guest.decoy_id)?;
         let generation = guest.params.as_ref()?.generation;
@@ -824,6 +1093,10 @@ mod tests {
     use foiled_core::catalogue::{DecoyKind, ListenPort};
     use foiled_vmctl::state::slot_host;
     use std::net::TcpListener;
+
+    fn delete(path: &Path) -> std::io::Result<bool> {
+        fs::remove_file(path).map(|()| true)
+    }
 
     const DECOY: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
     const TWIN: &str = "0a1b2c3dffffffffffffffffffffffff";
@@ -1107,6 +1380,12 @@ mod tests {
         let drive = h.layout.evidence("0a1b2c3d", 1).join(WRITABLE);
         assert!(drive.exists());
         assert!(h.rt.guests().unwrap().is_empty());
+        // Nor does the next generation's destroy, by an agent that has
+        // restarted and remembers nothing.
+        h.up(2);
+        h.rt.destroy(DECOY).unwrap();
+        assert!(drive.exists());
+        assert!(!h.layout.evidence("0a1b2c3d", 2).join(WRITABLE).exists());
     }
 
     #[test]
@@ -1180,6 +1459,238 @@ mod tests {
         assert_eq!(mode & 0o777, 0o440, "read-only, never executable");
         // Let the temporary directory be removed.
         fs::set_permissions(&kept, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Age every ring file, as if its run had ended a while ago.
+    fn settle(h: &Host) {
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        for f in fs::read_dir(h.dir.path().join("capture/0a1b2c3d")).unwrap() {
+            let f = fs::File::options().write(true).open(f.unwrap().path());
+            f.unwrap().set_modified(old).unwrap();
+        }
+    }
+
+    #[test]
+    fn finished_packets_are_offered_with_the_right_generation() {
+        let h = host();
+        h.up(1);
+        settle(&h);
+        assert!(h.rt.evidence().unwrap().is_empty(), "still being written");
+
+        // A flush closes the first ring of generation 1.
+        h.rt.capture_flush(DECOY).unwrap();
+        h.rt.destroy(DECOY).unwrap();
+        h.up(2);
+        settle(&h);
+        let ready = h.rt.evidence().unwrap();
+        assert_eq!(ready.len(), 2, "both of generation 1, none of 2");
+        for e in &ready {
+            assert_eq!(
+                (e.origin.decoy_id.as_str(), e.origin.generation),
+                (DECOY, 1)
+            );
+            assert_eq!(e.origin.guest_ip, "127.0.0.1");
+        }
+
+        h.rt.evidence_shipped(&ready[0]).unwrap();
+        assert!(!ready[0].path.exists() && ready[1].path.exists());
+        h.rt.destroy(DECOY).unwrap();
+        settle(&h);
+        for e in h.rt.evidence().unwrap() {
+            h.rt.evidence_shipped(&e).unwrap();
+        }
+        assert!(
+            !h.dir.path().join("capture/0a1b2c3d").exists(),
+            "notes go with the last ring"
+        );
+    }
+
+    /// Give a ring file of the running capture a size and an age in seconds.
+    fn ring_file(h: &Host, nn: &str, size: u64, age: u64) -> PathBuf {
+        let run = h.active.lock().unwrap()[&capture("0a1b2c3d")].clone();
+        let path = h
+            .dir
+            .path()
+            .join(format!("capture/0a1b2c3d/ring-{run}.pcap{nn}"));
+        let f = fs::File::create(&path).unwrap();
+        f.set_len(size).unwrap();
+        let at = std::time::SystemTime::now() - Duration::from_secs(age);
+        f.set_modified(at).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_full_ring_file_is_taken_out_of_reach_before_it_is_offered() {
+        let h = host();
+        h.up(1);
+        let full = ring_file(&h, "00", RING_FILE_FULL + 1, 60);
+        let open = ring_file(&h, "01", 500, 0);
+        let ready = h.rt.evidence().unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_ne!(ready[0].path, full);
+        assert!(!full.exists() && ready[0].path.exists());
+
+        // tcpdump wraps on to the name it used before.
+        let reused = ring_file(&h, "00", 700, 0);
+        let again = h.rt.evidence().unwrap();
+        assert_eq!(again, ready, "the same file under the same name");
+        h.rt.evidence_shipped(&ready[0]).unwrap();
+        assert_eq!(h.rt.prune_evidence(0, &delete).unwrap(), 0);
+        assert!(reused.exists() && open.exists(), "what is written to stays");
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_make_the_open_file_look_finished() {
+        let h = host();
+        h.up(1);
+        // The file being written carries an older time than one already full.
+        let full = ring_file(&h, "00", RING_FILE_FULL + 1, 60);
+        let open = ring_file(&h, "01", 500, 3600);
+        assert!(h.rt.evidence().unwrap().is_empty());
+        assert_eq!(h.rt.prune_evidence(0, &delete).unwrap(), 0);
+        assert!(full.exists() && open.exists());
+    }
+
+    #[test]
+    fn a_file_the_writer_reaches_first_is_given_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ring-a.pcap00");
+        fs::write(&path, vec![0; 500]).unwrap();
+        // Listed when it was full, emptied before the rename.
+        let listed = RingFile {
+            path: path.clone(),
+            run: "a".into(),
+            size: RING_FILE_FULL + 1,
+            modified: 1,
+            claimed: false,
+        };
+        assert!(claim(listed).is_none());
+        assert!(path.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_guest_that_never_got_healthy_still_leaves_usable_evidence() {
+        let h = host();
+        h.up(1);
+        h.rt.destroy(DECOY).unwrap();
+        let mut s = h.spec(DECOY, 2);
+        s.params.listen_ports[0].port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        h.rt.create(&s).unwrap();
+        h.rt.start(DECOY).unwrap_err();
+        h.rt.stop(DECOY).unwrap();
+        settle(&h);
+        let mut generations: Vec<u32> =
+            h.rt.evidence()
+                .unwrap()
+                .iter()
+                .map(|e| e.origin.generation)
+                .collect();
+        generations.sort_unstable();
+        assert_eq!(generations, [1, 2], "not filed under its predecessor");
+        h.rt.snapshot(DECOY, SnapshotKind::Forensic).unwrap();
+        let g2 = h
+            .dir
+            .path()
+            .join("capture/forensics")
+            .join(DECOY)
+            .join("g2");
+        fs::set_permissions(&g2, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_file_being_uploaded_is_not_pruned() {
+        let h = host();
+        h.up(1);
+        h.rt.stop(DECOY).unwrap();
+        settle(&h);
+        let busy = h.rt.evidence().unwrap()[0].path.clone();
+        assert_eq!(
+            h.rt.prune_evidence(0, &|p| if p == busy { Ok(false) } else { delete(p) })
+                .unwrap(),
+            0
+        );
+        assert!(busy.exists());
+        assert_eq!(h.rt.prune_evidence(0, &delete).unwrap(), 500);
+    }
+
+    #[test]
+    fn a_guest_whose_capture_never_started_can_still_be_snapshotted() {
+        let h = host();
+        h.rt.create(&h.spec(DECOY, 1)).unwrap();
+        h.fail_on("start foiled-capture");
+        h.rt.start(DECOY).unwrap_err();
+        h.rt.stop(DECOY).unwrap();
+        h.rt.snapshot(DECOY, SnapshotKind::Forensic).unwrap();
+        let g1 = h
+            .dir
+            .path()
+            .join("capture/forensics")
+            .join(DECOY)
+            .join("g1");
+        fs::set_permissions(&g1, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_ring_from_a_restarted_capture_is_still_attributed() {
+        let h = host();
+        h.up(1);
+        h.rt.stop(DECOY).unwrap();
+        let dir = h.dir.path().join("capture/0a1b2c3d");
+        fs::write(dir.join("ring-unknown.pcap00"), vec![1; 100]).unwrap();
+        fs::write(dir.join("ring-unknown.pcap01"), vec![1; 24]).unwrap();
+        // Newer than the note, old enough to be finished.
+        for f in fs::read_dir(&dir).unwrap() {
+            let path = f.unwrap().path();
+            if path.extension().is_some_and(|e| e == "json") {
+                let mut i: RingInfo = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                i.started_at = 1;
+                fs::write(&path, serde_json::to_vec(&i).unwrap()).unwrap();
+            }
+        }
+        settle(&h);
+        let ready = h.rt.evidence().unwrap();
+        let odd = ready
+            .iter()
+            .find(|e| e.path.ends_with("ring-unknown.pcap00"));
+        assert_eq!(odd.unwrap().origin.generation, 1);
+        assert!(
+            !dir.join("ring-unknown.pcap01").exists(),
+            "empty file dropped"
+        );
+    }
+
+    #[test]
+    fn old_packets_are_pruned_but_never_the_open_ring_or_a_drive() {
+        let h = host();
+        h.up(1);
+        h.rt.capture_flush(DECOY).unwrap();
+        settle(&h);
+        assert_eq!(h.rt.prune_evidence(500, &delete).unwrap(), 0);
+        assert_eq!(h.rt.prune_evidence(499, &delete).unwrap(), 500);
+        assert_eq!(
+            h.rt.prune_evidence(0, &delete).unwrap(),
+            0,
+            "the open ring stays"
+        );
+
+        h.rt.stop(DECOY).unwrap();
+        h.rt.snapshot(DECOY, SnapshotKind::Forensic).unwrap();
+        settle(&h);
+        h.rt.prune_evidence(0, &delete).unwrap();
+        // The drive is neither pruned nor offered for upload.
+        assert!(h.rt.evidence().unwrap().is_empty());
+        let g1 = h
+            .dir
+            .path()
+            .join("capture/forensics")
+            .join(DECOY)
+            .join("g1");
+        assert!(g1.join(WRITABLE).exists());
+        fs::set_permissions(&g1, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

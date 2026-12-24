@@ -191,11 +191,12 @@ These are the defaults for the MVP. #9 owns the final numbers.
 
 | Cap | Default | Enforced by |
 | --- | --- | --- |
-| Per-decoy ring | 20 files of 100 MB each, about 2 GB per decoy. The oldest file is overwritten when the ring wraps. | `tcpdump -C 100 -W 20` in `foiled-capture@.service` |
+| Ring | 20 files of 100 MB each, about 2 GB, for each run of a decoy's capture. The agent takes full files out of the ring every minute, so it only overwrites one if a decoy fills all 20 before that. | `tcpdump -C 100 -W 20` in `foiled-capture@.service` |
 | Snap length | Full packets by default. Set a short snap length (for example `-s 256`) for header-only capture where #16 minimisation calls for it. | `foiled-capture@.service` |
-| Upload and delete | Closed ring files are uploaded to R2 and deleted locally once the upload is confirmed. Local copies are a staging area, not an archive. R2 retention follows #16 (pcaps 14 days by default). | `foiled-hostd` |
-| Pressure warning | Capture volume above 80% used: the agent raises `capture_disk_pressure` (#15) and refuses new decoy launches. | `foiled-hostd` |
-| Hard stop | Capture volume above 95% used: the agent stops capture units for the oldest unpublished decoys first, keeps published decoys capturing, and reports it in the heartbeat. | `foiled-hostd` |
+| Upload and delete | Finished ring files go to R2 and are deleted here once stored. Local copies are a staging area, not an archive. R2 retention follows #16 (pcaps 14 days by default). | `foiled-hostd`, `[evidence]` in `hostd.toml` |
+| Total kept | 20 GiB of packet captures waiting for upload. Over it, the oldest finished files are deleted and the agent logs how much was lost. Raise it to fit the volume if uploads can be down for long. | `evidence.max_bytes` in `hostd.toml` |
+| Forensic drives | Kept in `forensics/<decoy_id>/` on the capture volume, up to `disk_mib` each. **Nothing uploads or deletes them.** Copy what you need and delete the rest within the [retention period](../privacy-and-retention.md) (7 days). | You |
+| Low disk | A forensic snapshot is refused when it would leave under 1 GiB free. The original drive then stays in `/srv/jailer/evidence/`, and the job result says so. | `foiled-hostd` |
 | Volume ceiling | The capture logical volume size (45 GiB above). Capture cannot spill onto the system disk or the state volume. | LVM |
 | Offline buffer | Event buffer in `/var/lib/foiled/buffer` capped at 1 GiB with oldest-drop, same semantics as edge sensors. | `foiled-hostd` (#41, #31) |
 
@@ -380,7 +381,7 @@ That installs the image under its own digest in `/srv/jailer/images/` and adds i
 
 ## Verification
 
-Run these after bring-up and after every host change. #41 owns the automated version of the "no management port" check.
+Run these after bring-up and after every host change. The Firecracker lab in CI also fails if the agent or Firecracker listens on a port, but it cannot see your host.
 
 | Check | Command | Expected |
 | --- | --- | --- |

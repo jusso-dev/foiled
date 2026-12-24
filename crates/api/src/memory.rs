@@ -1337,6 +1337,7 @@ impl Store for MemoryStore {
             .events
             .iter()
             .filter(|e| e.tenant_id.as_deref() == Some(tenant_id) && e.ts >= since)
+            .filter(|e| !e.is_evidence_object())
         {
             let r = rows.entry(e.src.ip.clone()).or_insert_with(|| IpIocRow {
                 ip: e.src.ip.clone(),

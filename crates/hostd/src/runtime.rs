@@ -4,13 +4,14 @@
 //! calls for tests and dry runs (`sandbox_runtime = "fake"`).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use foiled_core::agent::{DeadlineStop, DecoyParams, FailureCode, SandboxRuntime};
 
 use crate::config::{ConfigError, HostConfig};
 use crate::docker::DockerRuntime;
+use crate::evidence::Evidence;
 use crate::firecracker::FirecrackerRuntime;
 
 /// Build the runtime `cfg` names. Never substitutes one runtime for another:
@@ -186,6 +187,25 @@ pub trait Runtime: Send + Sync {
     fn guests(&self) -> RtResult<Vec<Guest>> {
         Ok(Vec::new())
     }
+    /// Finished packet captures that can be shipped, oldest first.
+    fn evidence(&self) -> RtResult<Vec<Evidence>> {
+        Ok(Vec::new())
+    }
+    /// `item` is stored in the evidence bucket: delete the local copy.
+    fn evidence_shipped(&self, _item: &Evidence) -> RtResult<()> {
+        Ok(())
+    }
+    /// Delete the oldest finished recordings until what is left fits in
+    /// `max_bytes`. `remove` deletes one, or returns false if it is in use.
+    /// Returns how many bytes went.
+    fn prune_evidence(
+        &self,
+        _max_bytes: u64,
+        _remove: &dyn Fn(&Path) -> std::io::Result<bool>,
+    ) -> RtResult<u64> {
+        Ok(0)
+    }
+
     /// The guest's log, when this runtime has one to follow.
     fn feed(&self, _guest: &Guest) -> Option<Feed> {
         None

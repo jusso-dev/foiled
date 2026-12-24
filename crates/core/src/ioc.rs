@@ -747,6 +747,9 @@ fn command_tokens(e: &CaptureEvent, cmd: &str) -> Vec<String> {
 }
 
 fn candidates(e: &CaptureEvent, opts: ExtractOptions, out: &mut Vec<Candidate>) {
+    if e.is_evidence_object() {
+        return;
+    }
     let mut s = Sink { e, out };
     let ua = |s: &mut Sink| {
         if let Some((k, v)) = ["user_agent", "ua"]
@@ -1205,6 +1208,10 @@ fn steps_for(e: &CaptureEvent) -> Vec<String> {
         Channel::Quarantine => vec!["quarantine".to_string()],
         Channel::Network => vec![],
     };
+    // Something the host stored, not a step the attacker took.
+    if e.is_evidence_object() {
+        return Vec::new();
+    }
     raw.iter().map(|s| printable(s)).collect()
 }
 
@@ -2026,6 +2033,41 @@ mod tests {
                 .file_ioc_limited
         );
         assert_eq!(values(&x, IocType::FileSha256), vec![sha]);
+    }
+
+    #[test]
+    fn a_stored_object_is_not_a_step_in_the_attack() {
+        let fingerprints = |events: Vec<Value>| {
+            let (_, x) = run(&parse(events), ExtractOptions::default());
+            values(&x, IocType::BehaviourFingerprint)
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let mut drive = ev(
+            "p1",
+            T0 + 60,
+            "filesystem",
+            "10.85.1.2",
+            json!({"evidence_object": "fs_diff", "size": 1024}),
+        );
+        drive["payload_ref"] = json!(format!("r2://b/t1/d1/_/filesystem/{}", "a".repeat(64)));
+
+        // One step is too few for a fingerprint, and the object adds none.
+        let one = hook("h1", T0, "203.0.113.7", "post_exploit", json!({}));
+        assert!(fingerprints(vec![one.clone(), drive.clone()]).is_empty());
+
+        // A real fingerprint stays the same once the object is uploaded.
+        let request = ev(
+            "a1",
+            T0 - 10,
+            "application",
+            "203.0.113.7",
+            json!({"method": "POST", "path": "/api/upload"}),
+        );
+        let before = fingerprints(vec![request.clone(), one.clone()]);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before, fingerprints(vec![request, one, drive]));
     }
 
     #[test]

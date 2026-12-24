@@ -55,14 +55,26 @@ The root image is exported from the same OCI image the catalogue pins ([`build/r
 
 ADR 0002 planned a host process under systemd for emulators and `runc` or gVisor for modules, and allowed a micro-VM for high-risk parsers. The micro-VM is now the only path on a Firecracker host, for both decoy kinds. It is a stronger boundary than either, there is one path to test instead of three, and a Redis emulator fits in 128 MiB. `foiled-emulator` (`crates/emulators`) serves one built-in profile and writes capture envelopes to the console; the agent replaces every identity field in them.
 
-A module needs an image built the same way from its own OCI image. A decoy made of several containers (SNARE with TANNER) is not supported yet.
+**Third-party modules are not ready to run.** The runtime would boot one from an image built the same way, but nothing in the guest puts the module's own log file on the console, and the agent does not apply the event mapping in its manifest (`foiled_emulators::manifest`). A Cowrie decoy would therefore record packets and no events. Its catalogue entry stays a draft with no pinned image, so it cannot be launched by accident. A decoy made of several containers (SNARE with TANNER) is not supported either.
 
 ### Stop, snapshot and restore
 
 - **Stop kills.** The ports close, then the VMM gets `SIGKILL`. There is no pause, so Firecracker runs with no API socket at all (`--no-api`).
 - **A forensic snapshot is the writable drive** of the stopped guest, copied read-only to `/var/lib/foiled/capture/forensics/<decoy_id>/g<generation>/` with a hashed manifest. It holds every change made to the image. **Guest memory is not captured**, so an implant that never touches disk is seen only in the packet capture and the logs.
-- **Lost evidence is reported.** Containment never waits for a snapshot, but if one fails the job result says so, and the original drive stays in `/srv/jailer/evidence/` instead of being wiped.
+- **Lost evidence is reported.** Containment never waits for a snapshot, but if one fails the job result says so, and the original drive stays in `/srv/jailer/evidence/` next to a file named `KEEP` instead of being wiped. Delete both once you have dealt with it.
 - **There is no baseline restore.** Every rotation is a cold build from the image. A guest boots in a few seconds.
+
+### Evidence upload
+
+Finished packet capture files go straight to R2 ([ADR 0005](0005-capture-layer.md), #41). `tcpdump` reuses its file names, so the agent first renames each full file out of its reach, and never touches one it may still be writing. Every minute it hashes what is finished, asks `POST /v0/uploads` for a URL, sends the file, puts a small envelope with the `payload_ref` in its event buffer, and deletes the local copy. The object key and the event id both come from the content, so a repeat after a crash changes nothing.
+
+The envelope is marked `evidence_object` in `data`. Its source is the guest's own address, so the control plane never treats it as an attacker: the attempt that was active at the time gains the `payload_ref`, and nothing else changes.
+
+While uploads are off or failing, files stay on the host up to a cap, and the oldest go first. The cap is enforced while an upload runs.
+
+**Forensic drives are not uploaded.** A whole guest drive is the most intrusive thing Foiled can hold. [Rotation](../rotation.md#forensic-snapshots) and [retention](../privacy-and-retention.md) give it a separate private bucket, 7 days, and an audited `forensics:read` scope, and the control plane has none of those yet. Until it does, drives stay on the sandbox host, readable only by `foiled-agent` and root. Nothing deletes them: an operator copies what is needed and removes the rest within the retention period.
+
+**File diffs and quarantine are not built.** [ADR 0005](0005-capture-layer.md) lists the `filesystem` and `quarantine` channels as MVP. The control plane accepts events on both, but the agent produces neither: it does not compare the writable drive with the image, and it does not extract dropped files. Until it does, a file an attacker writes is found by examining the forensic drive by hand.
 
 ### Limits
 

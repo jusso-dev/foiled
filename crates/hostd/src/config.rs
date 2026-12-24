@@ -61,6 +61,9 @@ pub struct HostConfig {
     /// Settings for the Firecracker runtime.
     #[serde(default)]
     pub firecracker: crate::firecracker::FirecrackerConfig,
+    /// Where packet captures and forensic drives go.
+    #[serde(default)]
+    pub evidence: crate::evidence::EvidenceConfig,
 }
 
 fn default_true() -> bool {

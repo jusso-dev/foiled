@@ -208,9 +208,9 @@ attacker ip link set eth0 up
 attacker ip link set lo up
 attacker ip route add default via "$WAN_GW"
 # Something to reach on each side, so a blocked connection means blocked.
-sudo ip netns exec attacker python3 -m http.server 80 --bind "$ATTACKER" --directory "$WORK/fc" >/dev/null 2>&1 &
+sudo ip netns exec attacker python3 -I scripts/firecracker-lab/http-ok.py "$ATTACKER" 80 &
 PIDS+=($!)
-python3 -m http.server 9999 --bind 0.0.0.0 --directory "$WORK/fc" >/dev/null 2>&1 &
+python3 -I scripts/firecracker-lab/http-ok.py 0.0.0.0 9999 &
 PIDS+=($!)
 sudo ip netns exec attacker python3 -I scripts/firecracker-lab/udp-echo.py "$ATTACKER" 53 &
 PIDS+=($!)
@@ -218,7 +218,7 @@ PIDS+=($!)
 if ! curl -s -m 3 -o /dev/null http://169.254.169.254/; then
   attacker ip addr add 169.254.169.254/32 dev lo
   sudo ip route add 169.254.169.254/32 via "$ATTACKER"
-  sudo ip netns exec attacker python3 -m http.server 80 --bind 169.254.169.254 --directory "$WORK/fc" >/dev/null 2>&1 &
+  sudo ip netns exec attacker python3 -I scripts/firecracker-lab/http-ok.py 169.254.169.254 80 &
   PIDS+=($!)
 fi
 wait_for "a metadata service" 10 curl -s -m 3 -o /dev/null http://169.254.169.254/
@@ -240,6 +240,9 @@ allowlist = ["${DEMO#*@}", "${PROBE#*@}", "emulator:redis/redis-7.0"]
 state_dir = "/var/lib/foiled"
 poll_secs = 1
 heartbeat_secs = 5
+
+[evidence]
+interval_secs = 2
 
 [[trusted_keys]]
 id = "lab"
@@ -342,6 +345,11 @@ h = hashlib.file_digest(open(f"{sys.argv[1]}/{m['file']}", "rb"), "sha256").hexd
 assert h == m["sha256"] and m["kind"] == "forensic", m
 print("snapshot", m["sha256"][:16], m["size"], "bytes")
 PY
+
+# The mock has no bucket. Finished packets must be offered, refused, and kept.
+wait_for "an upload attempt" 20 sh -c "sudo journalctl -u foiled-hostd | grep -q 'evidence stays on this host'"
+sudo sh -c "grep -l '\"generation\":1' /var/lib/foiled/capture/$SHORT/ring-*.json" >/dev/null \
+  || fail "generation 1's packets are not attributed"
 
 log "13. Root never runs a generation twice"
 # What a compromised agent could try: ask for the same guest again.

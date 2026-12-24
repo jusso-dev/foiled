@@ -455,7 +455,7 @@ async fn ingest_batch(batch: MessageBatch<serde_json::Value>, env: Env) -> worke
             let fresh: Vec<CaptureEvent> =
                 inserted.into_iter().map(|i| events[i].clone()).collect();
             if let Ok(radar) = env.analytics_engine("RADAR") {
-                for e in &fresh {
+                for e in fresh.iter().filter(|e| !e.is_evidence_object()) {
                     let point = AnalyticsEngineDataPointBuilder::new()
                         .indexes([e.catalogue_id.as_str()])
                         .add_blob(e.channel.as_str())

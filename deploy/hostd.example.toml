@@ -45,6 +45,17 @@ poll_secs = 5
 # Boot plus the first health check. A decoy that takes longer has failed.
 start_timeout_secs = 120
 
+# Packet captures. They go straight to the control plane's R2 bucket with a
+# short-lived URL for each file; this host holds no R2 credential. The drives of
+# compromised guests are never uploaded (docs/deploy/vps.md). These are the
+# defaults.
+[evidence]
+upload = true
+interval_secs = 60
+# Most disk that captures waiting for upload may use (20 GiB). Over it, the
+# oldest finished files are deleted.
+max_bytes = 21474836480
+
 # The control plane's job signing public key(s). Add the next key before
 # rotating, remove the old one after.
 [[trusted_keys]]

@@ -157,7 +157,9 @@ impl OfflineBuffer {
     fn enforce_cap(&mut self) -> std::io::Result<()> {
         loop {
             let segs = self.segments()?;
-            if segs.is_empty() || self.total_bytes()? <= self.cap_bytes {
+            // Never the segment just written to: dropping it would lose the
+            // newest events while telling the caller they are safe.
+            if segs.len() <= 1 || self.total_bytes()? <= self.cap_bytes {
                 return Ok(());
             }
             let (_, oldest) = &segs[0];

@@ -5,7 +5,7 @@
 
 use foiled_core::agent::{Heartbeat, JobResult, SignedJob};
 use foiled_core::auth::Role;
-use foiled_core::capture::CaptureEvent;
+use foiled_core::capture::{CaptureEvent, Channel};
 use foiled_core::enrolment::{EnrolRequest, EnrolResponse, RenewRequest};
 use serde::Deserialize;
 
@@ -63,6 +63,38 @@ pub struct ControlPlane {
     /// `hosts` or `sensors`.
     family: &'static str,
     http: reqwest::Client,
+    /// For the evidence bucket: no client certificate, and time for a large
+    /// object on a slow line.
+    bucket: reqwest::Client,
+}
+
+/// Ask to store one object. The control plane names it by its hash.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UploadRequest {
+    pub decoy_id: String,
+    pub channel: Channel,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// A short-lived URL for exactly that object.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UploadGrant {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub payload_ref: String,
+    /// Unix ms by the control plane's clock.
+    pub expires_at: i64,
+}
+
+/// One object in the evidence bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredObject {
+    pub payload_ref: String,
+    /// The latest time ingest will accept for an envelope about it. A host
+    /// clock that runs ahead must not cost the only reference to the object.
+    pub latest_ts: i64,
 }
 
 #[derive(Deserialize)]
@@ -82,10 +114,17 @@ impl ControlPlane {
             .timeout(std::time::Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("foiled-hostd/", env!("CARGO_PKG_VERSION")));
+        let mut bucket = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(3600))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("foiled-hostd/", env!("CARGO_PKG_VERSION")));
         if let Some(id) = identity {
             b = b.identity(id).https_only(true);
+            bucket = bucket.https_only(true);
         }
         Ok(ControlPlane {
+            bucket: bucket.build().map_err(|e| e.to_string())?,
             base: base.trim_end_matches('/').to_string(),
             host_id: host_id.to_string(),
             family: "hosts",
@@ -169,6 +208,58 @@ impl ControlPlane {
         res.json()
             .await
             .map_err(|e| ClientError::Unavailable(e.to_string()))
+    }
+
+    /// Store `file` in the evidence bucket. The bytes go straight to the bucket, without this host's certificate.
+    pub async fn upload(
+        &self,
+        request: &UploadRequest,
+        file: &std::path::Path,
+    ) -> Result<StoredObject, ClientError> {
+        let grant: UploadGrant = self
+            .post("/v0/uploads", request)
+            .await?
+            .json()
+            .await
+            .map_err(|e| ClientError::Unavailable(e.to_string()))?;
+        let unavailable = |e: String| ClientError::Unavailable(format!("evidence upload: {e}"));
+        if grant.method != "PUT"
+            || (self.base.starts_with("https://") && !grant.url.starts_with("https://"))
+        {
+            return Err(unavailable("the grant is not an https PUT".into()));
+        }
+        let body = tokio::fs::File::open(file)
+            .await
+            .map_err(|e| unavailable(e.to_string()))?;
+        let mut put = self
+            .bucket
+            .put(&grant.url)
+            .header(reqwest::header::CONTENT_LENGTH, request.size)
+            .body(body);
+        for (name, value) in &grant.headers {
+            put = put.header(name, value);
+        }
+        // Never log the URL: whoever has it can write this object.
+        let res = put
+            .send()
+            .await
+            .map_err(|e| unavailable(e.without_url().to_string()))?;
+        let status = res.status();
+        if status.is_success() {
+            Ok(StoredObject {
+                payload_ref: grant.payload_ref,
+                latest_ts: grant.expires_at,
+            })
+        } else if status.is_client_error() && status.as_u16() != 429 {
+            // About this object (a checksum, a size), unless it is a 403:
+            // that is the credentials, and no other object would fare better.
+            Err(ClientError::Refused(
+                status.as_u16(),
+                "evidence bucket".into(),
+            ))
+        } else {
+            Err(unavailable(format!("bucket answered {status}")))
+        }
     }
 
     pub async fn send_events(&self, events: &[CaptureEvent]) -> Result<(), ClientError> {
