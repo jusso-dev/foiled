@@ -282,6 +282,10 @@ fn valid_url(u: &str) -> bool {
 /// are skipped. The result is sorted and has no duplicates.
 pub fn observables_for_event(event: &CaptureEvent) -> Vec<Observable> {
     let mut out = Vec::new();
+    // The hash of a packet capture means nothing to anyone else.
+    if event.is_evidence_object() {
+        return out;
+    }
     let peer = match event.channel {
         Channel::Egress => event.dst.as_ref().map(|d| d.ip.as_str()),
         _ => Some(event.src.ip.as_str()),

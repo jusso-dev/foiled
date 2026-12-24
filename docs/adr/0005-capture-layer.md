@@ -74,7 +74,7 @@ The object key is everything after the bucket. Every segment is checked (no `..`
 
 ### Local buffer and disk caps
 
-On the host, capture writes append-only segments under `data/captures/<decoy-id>/<attempt-id or _>/<channel>/`. Segments are uploaded or sent, then pruned once the API confirms receipt. Default caps: pcap ring of 20 x 100 MB per decoy; at 80 % of the capture volume the host agent stops accepting new decoys and raises `capture_disk_pressure` (#15); at 95 % it stops the oldest pcap captures. Edge sensors use the same layout with the offline buffer rules in #31.
+On the host, events go through the agent's event buffer, and packet rings and forensic drives through `/var/lib/foiled/capture`. Files are uploaded, then deleted once stored. Default caps: a pcap ring of 20 x 100 MB per run, and 20 GiB of captures waiting for upload, oldest deleted first ([ADR 0012](0012-firecracker-runtime-as-built.md#evidence-upload)). Edge sensors use the same layout with the offline buffer rules in #31.
 
 ### Retention
 

@@ -11,6 +11,7 @@ use foiled_core::agent::{DeadlineStop, DecoyParams, FailureCode, SandboxRuntime}
 
 use crate::config::{ConfigError, HostConfig};
 use crate::docker::DockerRuntime;
+use crate::evidence::Evidence;
 use crate::firecracker::FirecrackerRuntime;
 
 /// Build the runtime `cfg` names. Never substitutes one runtime for another:
@@ -186,6 +187,20 @@ pub trait Runtime: Send + Sync {
     fn guests(&self) -> RtResult<Vec<Guest>> {
         Ok(Vec::new())
     }
+    /// Finished recordings and drives that can be shipped, oldest first.
+    fn evidence(&self) -> RtResult<Vec<Evidence>> {
+        Ok(Vec::new())
+    }
+    /// `item` is stored in the evidence bucket: delete the local copy.
+    fn evidence_shipped(&self, _item: &Evidence, _payload_ref: &str) -> RtResult<()> {
+        Ok(())
+    }
+    /// Delete the oldest finished recordings until what is left fits in
+    /// `max_bytes`. Returns how many bytes went.
+    fn prune_evidence(&self, _max_bytes: u64) -> RtResult<u64> {
+        Ok(0)
+    }
+
     /// The guest's log, when this runtime has one to follow.
     fn feed(&self, _guest: &Guest) -> Option<Feed> {
         None

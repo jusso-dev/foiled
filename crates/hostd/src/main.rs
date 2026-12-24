@@ -17,6 +17,7 @@ use foiled_hostd::buffer::SharedBuffer;
 use foiled_hostd::client::ControlPlane;
 use foiled_hostd::config::{HostConfig, SandboxRuntime};
 use foiled_hostd::enrol::IdentityFiles;
+use foiled_hostd::evidence::Shipper;
 use foiled_hostd::firecracker::kvm_present;
 use foiled_hostd::follow::follow;
 use foiled_hostd::gate::{JobGate, ReplayStore};
@@ -206,6 +207,12 @@ async fn run(cfg: HostConfig) {
     } else {
         None
     };
+    let (current_cp, shipper_cp) = tokio::sync::watch::channel(agent.cp.clone());
+    let shipper = tokio::spawn(foiled_hostd::evidence::run(
+        Shipper::new(agent.runtime.clone(), agent.buffer.clone()),
+        cfg.evidence.clone(),
+        shipper_cp,
+    ));
     let mut poll = tokio::time::interval(Duration::from_secs(cfg.poll_secs));
     let mut beat = tokio::time::interval(Duration::from_secs(cfg.heartbeat_secs));
     let mut renewal = tokio::time::interval(Duration::from_secs(3600));
@@ -229,6 +236,7 @@ async fn run(cfg: HostConfig) {
                         Ok(Some(meta)) => {
                             eprintln!("foiled-hostd: renewed certificate {}", meta.cert_sha256);
                             agent.cp = control_plane(&cfg);
+                            let _ = current_cp.send(agent.cp.clone());
                         }
                         Ok(None) => {}
                         Err(e) => eprintln!("foiled-hostd: {e}"),
@@ -237,6 +245,8 @@ async fn run(cfg: HostConfig) {
             }
         }
     }
+    // An upload cut short is repeated after the restart, under the same name.
+    shipper.abort();
     if let Some((task, writer)) = supervisor {
         let _ = shutdown.send(true);
         let _ = task.await;

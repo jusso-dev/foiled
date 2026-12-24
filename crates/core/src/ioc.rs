@@ -747,6 +747,9 @@ fn command_tokens(e: &CaptureEvent, cmd: &str) -> Vec<String> {
 }
 
 fn candidates(e: &CaptureEvent, opts: ExtractOptions, out: &mut Vec<Candidate>) {
+    if e.is_evidence_object() {
+        return;
+    }
     let mut s = Sink { e, out };
     let ua = |s: &mut Sink| {
         if let Some((k, v)) = ["user_agent", "ua"]

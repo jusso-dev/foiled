@@ -241,6 +241,9 @@ state_dir = "/var/lib/foiled"
 poll_secs = 1
 heartbeat_secs = 5
 
+[evidence]
+interval_secs = 2
+
 [[trusted_keys]]
 id = "lab"
 public_key = "$PUBLIC_KEY"
@@ -342,6 +345,11 @@ h = hashlib.file_digest(open(f"{sys.argv[1]}/{m['file']}", "rb"), "sha256").hexd
 assert h == m["sha256"] and m["kind"] == "forensic", m
 print("snapshot", m["sha256"][:16], m["size"], "bytes")
 PY
+
+# The mock has no bucket. Finished packets must be offered, refused, and kept.
+wait_for "an upload attempt" 20 sh -c "sudo journalctl -u foiled-hostd | grep -q 'evidence stays on this host'"
+sudo sh -c "grep -l '\"generation\":1' /var/lib/foiled/capture/$SHORT/ring-*.json" >/dev/null \
+  || fail "generation 1's packets are not attributed"
 
 log "13. Root never runs a generation twice"
 # What a compromised agent could try: ask for the same guest again.

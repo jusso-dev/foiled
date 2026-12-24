@@ -120,8 +120,20 @@ async fn ip_iocs_aggregate_per_source_and_respect_since() {
         stamped(fixture("emulator-redis.json"), &tenant),
     ];
     insert_events(&c, &events, 1).await.unwrap();
+    // A stored packet capture names the guest, which is not an indicator.
+    // An event without data still counts.
+    let mut stored = events[0].clone();
+    stored.event_id = "stored-pcap".into();
+    stored.src.ip = "10.85.1.2".into();
+    stored.data = serde_json::from_str(r#"{"evidence_object": "pcap"}"#).unwrap();
+    let mut bare = events[2].clone();
+    bare.event_id = "bare".into();
+    bare.data.clear();
+    insert_events(&c, &[stored, bare], 1).await.unwrap();
     let rows = ip_iocs(&c, &tenant, 0).await.unwrap();
     assert_eq!(rows.len(), 2);
+    let redis = rows.iter().find(|r| r.ip == "198.51.100.23").unwrap();
+    assert_eq!(redis.events, 2);
     let attacker = rows.iter().find(|r| r.ip == "203.0.113.7").unwrap();
     assert_eq!(attacker.events, 2);
     assert_eq!(attacker.hook_cves, vec!["FOILED-DEMO-0001".to_string()]);

@@ -72,7 +72,7 @@ Paths, commands, headers and file names in summaries are attacker-controlled. Su
 
 ## Pcap extract
 
-Each decoy has a tcpdump ring on the host side of its tap: 20 files of 100 MB per run in `/var/lib/foiled/capture/<id8>/ring-<run>.pcapNN` (`<id8>` is the first 8 characters of the decoy id), written by [`foiled-capture@.service`](../deploy/systemd/foiled-capture@.service) ([vps.md](deploy/vps.md#pcap-disk-caps)). `foiled-hostd` uploads closed files to R2 and deletes the local copy (#9), under the [ADR 0005](adr/0005-capture-layer.md#payload_ref-and-the-r2-key-layout) key layout with `_` for the attempt, because one ring file spans many attempts.
+Each decoy has a tcpdump ring on the host side of its tap: 20 files of 100 MB per run in `/var/lib/foiled/capture/<id8>/ring-<run>.pcapNN` (`<id8>` is the first 8 characters of the decoy id), written by [`foiled-capture@.service`](../deploy/systemd/foiled-capture@.service) ([vps.md](deploy/vps.md#pcap-disk-caps)). `foiled-hostd` uploads finished files to R2 and deletes the local copy (#41), under the [ADR 0005](adr/0005-capture-layer.md#payload_ref-and-the-r2-key-layout) key layout with `_` for the attempt, because one ring file spans many attempts.
 
 The `pcap` block gives everything needed to cut one attempt out of that:
 

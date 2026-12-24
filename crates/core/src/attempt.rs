@@ -202,11 +202,17 @@ impl<'a> EventIndex<'a> {
 /// Channels whose `src` is the attacker. Egress, DNS, process and file
 /// events are emitted from inside the decoy, so their `src` is the guest;
 /// they join the attempt active on that decoy at the time.
-fn attacker_facing(c: Channel) -> bool {
-    matches!(c, Channel::Network | Channel::Application | Channel::Hook)
+fn attacker_facing(e: &CaptureEvent) -> bool {
+    matches!(
+        e.channel,
+        Channel::Network | Channel::Application | Channel::Hook
+    ) && !e.is_evidence_object()
 }
 
 fn signal_of(e: &CaptureEvent) -> Option<StateSignal> {
+    if e.is_evidence_object() {
+        return None;
+    }
     match e.channel {
         Channel::Hook => match e.hook.as_ref().map(|h| h.stage) {
             Some(HookStage::Trigger) => Some(StateSignal::HookTrigger),
@@ -280,7 +286,7 @@ pub fn group(
 
     for e in sorted {
         let tenant = e.tenant_id.clone().unwrap_or_default();
-        let idx = if attacker_facing(e.channel) {
+        let idx = if attacker_facing(e) {
             let key = (&e.decoy_id, &e.src.ip, &e.source);
             match open.get(&key) {
                 Some(&i) if e.ts - attempts[i].last_seen <= idle_gap_ms => i,
@@ -346,7 +352,9 @@ pub fn group(
         };
 
         let a = &mut attempts[idx];
-        a.last_seen = a.last_seen.max(e.ts);
+        if !e.is_evidence_object() {
+            a.last_seen = a.last_seen.max(e.ts);
+        }
         a.event_ids.push(e.event_id.clone());
         for r in e
             .payload_ref
@@ -394,7 +402,7 @@ pub fn group(
 pub fn noise_score(src: &str, events: &[CaptureEvent], hints: &NoiseFacts) -> NoiseScore {
     let mine: Vec<&CaptureEvent> = events
         .iter()
-        .filter(|e| attacker_facing(e.channel) && e.src.ip == src)
+        .filter(|e| attacker_facing(e) && e.src.ip == src)
         .collect();
     let hits = mine.len() as u64;
     let decoys: BTreeSet<&str> = mine.iter().map(|e| e.decoy_id.as_str()).collect();
@@ -499,6 +507,58 @@ mod tests {
         vs.into_iter()
             .map(|v| serde_json::from_value(v).unwrap())
             .collect()
+    }
+
+    /// A stored packet capture, as the host agent reports it.
+    fn stored_pcap(id: &str, ts: i64) -> serde_json::Value {
+        let mut v = ev(
+            id,
+            ts,
+            "d1",
+            "foiled/demo-app/1.0.0",
+            "10.85.1.2",
+            "network",
+        );
+        v["payload_ref"] = json!(format!("r2://b/t1/d1/_/network/{}", "a".repeat(64)));
+        v["data"] = json!({"evidence_object": "pcap", "size": 1024});
+        v
+    }
+
+    #[test]
+    fn stored_evidence_joins_an_attempt_and_never_starts_or_moves_one() {
+        let probe = ev(
+            "e1",
+            T0,
+            "d1",
+            "foiled/demo-app/1.0.0",
+            "198.51.100.9",
+            "application",
+        );
+        let events = parse(vec![probe.clone(), stored_pcap("p1", T0 + 1000)]);
+        let (attempts, orphans) = group(&events, 60_000, &ExtraSignals::new());
+        assert_eq!((attempts.len(), orphans.len()), (1, 0));
+        let a = &attempts[0];
+        assert_eq!(a.src, "198.51.100.9");
+        assert_eq!(a.payload_refs.len(), 1, "the analyst can find the packets");
+        assert_eq!((a.last_seen, a.state), (T0, AttemptState::Probe));
+
+        let mut drive = stored_pcap("p2", T0 + 2000);
+        drive["channel"] = json!("filesystem");
+        drive["data"]["evidence_object"] = json!("forensic_drive");
+        let events = parse(vec![probe, drive]);
+        let (attempts, _) = group(&events, 60_000, &ExtraSignals::new());
+        assert_eq!(attempts[0].state, AttemptState::Probe, "not a file write");
+
+        let events = parse(vec![stored_pcap("p1", T0)]);
+        let (attempts, orphans) = group(&events, 60_000, &ExtraSignals::new());
+        assert_eq!((attempts.len(), orphans.len()), (0, 1));
+        assert!(crate::ioc::event_observables(&events[0]).is_empty());
+        assert!(crate::enrichment::observables_for_event(&events[0]).is_empty());
+
+        // The marker alone, without a stored object, changes nothing.
+        let mut fake = stored_pcap("p3", T0);
+        fake.as_object_mut().unwrap().remove("payload_ref");
+        assert!(!parse(vec![fake])[0].is_evidence_object());
     }
 
     #[test]

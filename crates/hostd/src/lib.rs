@@ -19,6 +19,7 @@ pub mod config;
 pub mod docker;
 pub mod egress;
 pub mod enrol;
+pub mod evidence;
 pub mod executor;
 pub mod firecracker;
 pub mod follow;

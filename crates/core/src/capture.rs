@@ -18,6 +18,9 @@ use crate::catalogue::DecoyKind;
 pub const MAX_EVENT_BYTES: usize = 16 * 1024;
 /// Largest batch accepted by one ingest request.
 pub const MAX_BATCH: usize = 100;
+/// Key in `data` that marks an envelope about a stored object (a packet
+/// capture, a forensic drive) rather than something an attacker did.
+pub const EVIDENCE_OBJECT: &str = "evidence_object";
 /// How far in the future (clock skew) an event timestamp may be.
 pub const MAX_FUTURE_SKEW_MS: i64 = 5 * 60 * 1000;
 
@@ -373,6 +376,13 @@ impl CaptureEvent {
             }
         }
         out
+    }
+
+    /// The host stored a large object and this envelope points at it. Its
+    /// `src` is the guest, not an attacker, so it is never an indicator, a
+    /// sign of activity or the start of an attempt.
+    pub fn is_evidence_object(&self) -> bool {
+        self.payload_ref.is_some() && self.data.contains_key(EVIDENCE_OBJECT)
     }
 
     /// Replace whatever the sender claimed about itself with its verified

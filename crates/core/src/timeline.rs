@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::attempt::{Attempt, AttemptState, StateSignal};
-use crate::capture::{CaptureEvent, Channel, Severity};
+use crate::capture::{CaptureEvent, Channel, EVIDENCE_OBJECT, Severity};
 use crate::sigv4::amz_date;
 
 /// Longest summary kept, in characters, before `…` is appended.
@@ -148,6 +148,11 @@ fn endpoint(e: &Option<crate::capture::Endpoint>) -> String {
 pub fn summarise(e: &CaptureEvent) -> String {
     let d = |k: &str| text(e.data.get(k));
     let s = match e.channel {
+        _ if e.is_evidence_object() => format!(
+            "stored {} ({} bytes)",
+            d(EVIDENCE_OBJECT).unwrap_or_default(),
+            d("size").unwrap_or_else(|| "?".into())
+        ),
         Channel::Application => match (d("method"), d("path"), d("command")) {
             (Some(m), Some(p), _) => match d("status") {
                 Some(st) => format!("{m} {p} -> {st}"),

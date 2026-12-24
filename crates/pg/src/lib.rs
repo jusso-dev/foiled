@@ -356,6 +356,9 @@ pub async fn ip_iocs(client: &Client, tenant_id: &str, since: i64) -> Result<Vec
                     array_remove(array_agg(DISTINCT body->'hook'->>'cve_id'), NULL) AS hook_cves
              FROM capture_events
              WHERE tenant_id = $1 AND ts >= $2
+               -- Stored evidence names the guest as its source, not an attacker.
+               -- IS NOT TRUE, because an event without data gives NULL.
+               AND (body->'data' ? 'evidence_object') IS NOT TRUE
              GROUP BY src_ip
              ORDER BY min(ts), host(src_ip)",
             &[&tenant_id, &since],
