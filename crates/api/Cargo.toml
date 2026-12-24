@@ -34,12 +34,12 @@ worker = { workspace = true, features = ["d1", "queue", "tokio-postgres"] }
 [build-dependencies]
 foiled-yaml = { path = "../yaml" }
 serde_json.workspace = true
-walkdir = "2"
+walkdir = "3"
 
 [dev-dependencies]
 foiled-yaml = { path = "../yaml" }
 http-body-util = "0.1"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 peak_alloc = "0.3"
 tokio.workspace = true
 tower.workspace = true
