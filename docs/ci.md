@@ -8,7 +8,7 @@ CI runs on every pull request and on every push to `main`, using GitHub-hosted r
 | --- | --- |
 | Rust (fmt, clippy, test) | `cargo fmt --check`, `cargo clippy` with warnings as errors, and `cargo test` for the whole workspace on the host target. |
 | Rust (wasm32 Worker build) | `crates/api` passes clippy and builds in release mode for `wasm32-unknown-unknown`. Every crate the API Worker pulls in must build for Workers (ADR 0009, #40). |
-| Front end (lint, typecheck, test, build) | Biome lint and format check, `wrangler types` plus React Router typegen plus `tsc`, Vitest unit tests and a production build of every package in the pnpm workspace. |
+| Front end (lint, typecheck, test, build) | Biome lint and format check, React Router typegen (which also generates the Worker types) plus `tsc`, Vitest unit tests and a production build of every package in the pnpm workspace. |
 | Docs and schemas | `foiled-lint` checks that every `*.schema.json` is a valid JSON Schema and that catalogue entries and other bound data files validate against their schema. The OASIS `stix2-validator` (pinned 3.2.0) validates the golden STIX bundles in strict mode (#13). Lychee checks internal Markdown links offline. |
 
 ## Run the same checks locally

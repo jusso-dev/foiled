@@ -7,7 +7,7 @@
  *   front of it. Serves only the allow-list below and a plain 404 for
  *   everything else, so a console route can never leak onto the open site.
  *
- * The surface comes from the `FOILED_SURFACE` var in wrangler.jsonc. Pure
+ * The surface comes from the `FOILED_SURFACE` var in cloudflare.config.ts. Pure
  * functions only, so the rules are unit tested without a Worker.
  */
 import { SLUG_PATTERN } from "./public-types";

@@ -177,15 +177,15 @@ API Worker, `crates/api/wrangler.jsonc`. Binding names only. Every ID is a place
 }
 ```
 
-Console Worker, `web/wrangler.jsonc`, showing only the Service Binding to the API Worker:
+Console Worker, `web/cloudflare.config.ts` (the Cloudflare Vite plugin no longer reads a Wrangler config from version 2), showing only the Service Binding to the API Worker:
 
-```jsonc
-{
-  "name": "foiled-web",
-  "services": [
-    { "binding": "API", "service": "foiled-api" }
-  ]
-}
+```ts
+export default defineConfig({
+  worker: {
+    name: "foiled-web",
+    env: { API: bindings.worker({ worker: "foiled-api" }) },
+  },
+});
 ```
 
 The ingest Queue consumer runs in the API Worker for the MVP. It can move to its own Worker later without changing producers.

@@ -1,6 +1,6 @@
 /**
  * Per-client rate limit on the public surface (#35), using the Workers Rate
- * Limiting binding `PUBLIC_RATE_LIMIT` (wrangler.jsonc `env.public`). The
+ * Limiting binding `PUBLIC_RATE_LIMIT` (cloudflare.config.ts, mode `public`). The
  * console has no binding and is never limited here; Access sits in front.
  */
 import { clientIpFrom } from "./client-ip";

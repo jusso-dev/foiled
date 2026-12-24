@@ -288,11 +288,11 @@ Attacker-controlled fields (sources, paths, labels, timeline summaries, IOC valu
 
 | Setting | Where | Default | Purpose |
 | --- | --- | --- | --- |
-| `SESSION_SECRET` | Worker secret (`wrangler secret put SESSION_SECRET`), or `web/.dev.vars` locally | none: sign-in refused | At least 32 random characters. Rotating it signs everyone out. |
+| `SESSION_SECRET` | Worker secret (`wrangler secret put SESSION_SECRET --name foiled-web`), or `web/.dev.vars` locally | none: sign-in refused | At least 32 random characters. Rotating it signs everyone out. |
 | `QUARANTINE_DOWNLOADS` | Worker variable | off | `on` enables the double-confirm download flow. |
 | `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD` | Worker secrets | none: every request refused | Verify Cloudflare Access JWTs in the console Worker. Required outside development. |
 | `CONSOLE_ENV` | `web/.dev.vars` only | unset (production) | `development` allows running without Access and without the revocation binding. Never set it on a deployed Worker. |
-| `SESSION_REVOCATIONS` | Durable Object binding in `web/wrangler.jsonc` | configured | Server-side sign-out (class `SessionRevocations`, migration `v1`). |
+| `SESSION_REVOCATIONS` | Durable Object binding in `web/cloudflare.config.ts` | configured | Server-side sign-out (class `SessionRevocations`). |
 
 Local development: put `SESSION_SECRET` and `CONSOLE_ENV=development` in `web/.dev.vars` (ignored by git) and run the API Worker locally so the `API` Service Binding resolves. Sign in with a token from the mock or a local D1. No real tokens belong in the tree.
 
