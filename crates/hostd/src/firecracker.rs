@@ -14,7 +14,7 @@
 //! Every decision that matters for containment is made again, as root, by
 //! `foiled-vmctl` from root-owned policy.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -200,6 +200,10 @@ struct RingFile {
     modified: i64,
 }
 
+/// Next to a retired drive whose snapshot failed. Destroying the decoy leaves
+/// that drive alone. An operator who has dealt with it deletes both files.
+const ONLY_COPY: &str = "KEEP";
+
 /// A pcap file with a header and no packets.
 const EMPTY_PCAP: u64 = 24;
 
@@ -214,9 +218,6 @@ pub struct FirecrackerRuntime {
     deadlines: DeadlineLog,
     /// One lock per decoy: a slow start must not delay another's freeze.
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// Drives whose snapshot failed. They are the only copy, so destroying
-    /// the decoy leaves them where they are.
-    unsaved: Mutex<HashSet<PathBuf>>,
 }
 
 fn err(what: &str, e: impl std::fmt::Display) -> RuntimeError {
@@ -285,7 +286,6 @@ impl FirecrackerRuntime {
             running: Mutex::default(),
             deadlines: DeadlineLog::default(),
             locks: Mutex::default(),
-            unsaved: Mutex::default(),
         }
     }
 
@@ -800,10 +800,9 @@ impl Runtime for FirecrackerRuntime {
         let id = self.id(decoy_id)?;
         let lock = self.lock_for(id);
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
         for dir in self.retired_drives(id) {
             let drive = dir.join(WRITABLE);
-            if unsaved.contains(&drive) {
+            if dir.join(ONLY_COPY).exists() {
                 eprintln!(
                     "foiled-hostd: {} is the only copy and stays",
                     drive.display()
@@ -842,16 +841,21 @@ impl Runtime for FirecrackerRuntime {
         }
         let from = self.layout.evidence(id, r.params.generation).join(WRITABLE);
         let saved = self.save_drive(&r, &from);
-        let mut unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
         match saved {
             Ok(()) => {
-                unsaved.remove(&from);
+                let _ = fs::remove_file(from.with_file_name(ONLY_COPY));
                 Ok(format!("{id}-g{}", r.params.generation))
             }
             Err(e) if from.exists() => {
-                let e = RuntimeError::new(format!("{e}; the drive stays at {}", from.display()));
-                unsaved.insert(from);
-                Err(e)
+                // On disk, so that a restarted agent does not wipe it either.
+                let marked = fs::write(from.with_file_name(ONLY_COPY), e.message.as_bytes());
+                if let Err(m) = marked {
+                    eprintln!("foiled-hostd: cannot mark {}: {m}", from.display());
+                }
+                Err(RuntimeError::new(format!(
+                    "{e}; the drive stays at {}",
+                    from.display()
+                )))
             }
             Err(e) => Err(e),
         }
@@ -1360,6 +1364,12 @@ mod tests {
         let drive = h.layout.evidence("0a1b2c3d", 1).join(WRITABLE);
         assert!(drive.exists());
         assert!(h.rt.guests().unwrap().is_empty());
+        // Nor does the next generation's destroy, by an agent that has
+        // restarted and remembers nothing.
+        h.up(2);
+        h.rt.destroy(DECOY).unwrap();
+        assert!(drive.exists());
+        assert!(!h.layout.evidence("0a1b2c3d", 2).join(WRITABLE).exists());
     }
 
     #[test]

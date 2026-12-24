@@ -33,6 +33,8 @@ type Stored = Arc<Mutex<Vec<(String, HeaderMap, Bytes)>>>;
 struct Bucket {
     stored: Stored,
     down: Arc<Mutex<bool>>,
+    /// Refuse a body that contains this, as R2 does for a bad checksum.
+    refuses: Arc<Mutex<Option<&'static str>>>,
 }
 
 async fn store_object(
@@ -43,6 +45,11 @@ async fn store_object(
 ) -> StatusCode {
     if *b.down.lock().unwrap() {
         return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    if let Some(bad) = *b.refuses.lock().unwrap()
+        && body.windows(bad.len()).any(|w| w == bad.as_bytes())
+    {
+        return StatusCode::BAD_REQUEST;
     }
     b.stored
         .lock()
@@ -274,7 +281,10 @@ async fn a_capture_goes_to_the_bucket_and_only_a_reference_to_the_api() {
         assert!(!headers.contains_key("authorization"));
     }
     let reference = format!("r2://foiled-evidence/{key}");
-    assert_eq!(*rt.shipped.lock().unwrap(), [reference.clone()]);
+    assert_eq!(
+        rt.shipped.lock().unwrap().as_slice(),
+        std::slice::from_ref(&reference)
+    );
 
     // The API accepts the envelope, and nobody mistakes the guest for an
     // attacker.
@@ -321,13 +331,30 @@ async fn nothing_is_lost_while_the_bucket_or_uploads_are_off() {
 }
 
 #[tokio::test]
+async fn a_bad_file_does_not_hold_up_the_rest() {
+    let lab = lab(true).await;
+    *lab.bucket.refuses.lock().unwrap() = Some("mangled");
+    let mangled = lab.item(&lab.decoy, "a.pcap", b"mangled");
+    let gone = lab.item(&lab.decoy, "b.pcap", b"");
+    std::fs::remove_file(&gone.path).unwrap();
+    let good = lab.item(&lab.decoy, "c.pcap", b"packets");
+    let (mut shipper, rt, _) = lab.shipper(vec![mangled.clone(), gone.clone(), good]);
+    assert_eq!(shipper.ship(&lab.cp).await.unwrap(), 1);
+    assert_eq!(*rt.items.lock().unwrap(), [mangled.clone(), gone]);
+    assert!(mangled.path.exists());
+}
+
+#[tokio::test]
 async fn one_refused_file_does_not_hold_up_the_rest() {
     let lab = lab(true).await;
     let stranger = lab.item("0000000000000000000000000000dead", "x.pcap", b"not ours");
     let mine = lab.item(&lab.decoy, "a.pcap", b"packets");
     let (mut shipper, rt, _) = lab.shipper(vec![stranger.clone(), mine]);
     assert_eq!(shipper.ship(&lab.cp).await.unwrap(), 1);
-    assert_eq!(*rt.items.lock().unwrap(), [stranger.clone()]);
+    assert_eq!(
+        rt.items.lock().unwrap().as_slice(),
+        std::slice::from_ref(&stranger)
+    );
     assert!(stranger.path.exists(), "kept for an operator");
     assert_eq!(
         shipper.ship(&lab.cp).await.unwrap(),

@@ -234,10 +234,18 @@ impl ControlPlane {
             .send()
             .await
             .map_err(|e| unavailable(e.without_url().to_string()))?;
-        if res.status().is_success() {
+        let status = res.status();
+        if status.is_success() {
             Ok(grant.payload_ref)
+        } else if status.is_client_error() && status.as_u16() != 429 {
+            // About this object (a checksum, a size), unless it is a 403:
+            // that is the credentials, and no other object would fare better.
+            Err(ClientError::Refused(
+                status.as_u16(),
+                "evidence bucket".into(),
+            ))
         } else {
-            Err(unavailable(format!("bucket answered {}", res.status())))
+            Err(unavailable(format!("bucket answered {status}")))
         }
     }
 

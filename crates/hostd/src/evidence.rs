@@ -10,7 +10,7 @@
 //! Every step can be repeated: the object key and the event id both come from
 //! the content, so a crash half way costs an upload, not a duplicate.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -156,8 +156,11 @@ fn envelope(e: &Evidence, sha256: &str, size: u64, payload_ref: String) -> Captu
 pub struct Shipper {
     pub runtime: Arc<dyn Runtime>,
     pub buffer: SharedBuffer,
-    /// Refused by the control plane. Tried again after an agent restart.
+    /// Refused for good. Tried again after an agent restart.
     refused: HashSet<PathBuf>,
+    /// Hashes of files still waiting. They no longer change, and an outage
+    /// must not mean reading gigabytes again every minute.
+    hashed: HashMap<PathBuf, (String, u64)>,
 }
 
 impl Shipper {
@@ -166,6 +169,7 @@ impl Shipper {
             runtime,
             buffer,
             refused: HashSet::new(),
+            hashed: HashMap::new(),
         }
     }
 
@@ -179,16 +183,32 @@ impl Shipper {
             .map_err(|e| local(e.to_string()))?
             .map_err(|e| local(e.to_string()))?;
         self.refused.retain(|p| p.exists());
+        self.hashed.retain(|p, _| p.exists());
         let mut sent = 0;
         for item in ready {
             if self.refused.contains(&item.path) {
                 continue;
             }
-            let path = item.path.clone();
-            let (sha256, size) = tokio::task::spawn_blocking(move || hash_file(&path))
-                .await
-                .map_err(|e| local(e.to_string()))?
-                .map_err(|e| local(format!("{}: {e}", item.path.display())))?;
+            let (sha256, size) = match self.hashed.get(&item.path) {
+                Some(known) => known.clone(),
+                None => {
+                    let path = item.path.clone();
+                    let read = tokio::task::spawn_blocking(move || hash_file(&path))
+                        .await
+                        .map_err(|e| local(e.to_string()))?;
+                    match read {
+                        Ok(h) => {
+                            self.hashed.insert(item.path.clone(), h.clone());
+                            h
+                        }
+                        // One bad file must not hold up the others.
+                        Err(e) => {
+                            eprintln!("foiled-hostd: evidence {}: {e}", item.path.display());
+                            continue;
+                        }
+                    }
+                }
+            };
             let request = UploadRequest {
                 decoy_id: item.origin.decoy_id.clone(),
                 channel: item.object.channel(),

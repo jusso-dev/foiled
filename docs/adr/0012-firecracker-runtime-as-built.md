@@ -61,7 +61,7 @@ ADR 0002 planned a host process under systemd for emulators and `runc` or gVisor
 
 - **Stop kills.** The ports close, then the VMM gets `SIGKILL`. There is no pause, so Firecracker runs with no API socket at all (`--no-api`).
 - **A forensic snapshot is the writable drive** of the stopped guest, copied read-only to `/var/lib/foiled/capture/forensics/<decoy_id>/g<generation>/` with a hashed manifest. It holds every change made to the image. **Guest memory is not captured**, so an implant that never touches disk is seen only in the packet capture and the logs.
-- **Lost evidence is reported.** Containment never waits for a snapshot, but if one fails the job result says so, and the original drive stays in `/srv/jailer/evidence/` instead of being wiped.
+- **Lost evidence is reported.** Containment never waits for a snapshot, but if one fails the job result says so, and the original drive stays in `/srv/jailer/evidence/` next to a file named `KEEP` instead of being wiped. Delete both once you have dealt with it.
 - **There is no baseline restore.** Every rotation is a cold build from the image. A guest boots in a few seconds.
 
 ### Evidence upload
