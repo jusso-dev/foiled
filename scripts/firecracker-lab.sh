@@ -208,9 +208,9 @@ attacker ip link set eth0 up
 attacker ip link set lo up
 attacker ip route add default via "$WAN_GW"
 # Something to reach on each side, so a blocked connection means blocked.
-sudo ip netns exec attacker python3 -m http.server 80 --bind "$ATTACKER" --directory "$WORK/fc" >/dev/null 2>&1 &
+sudo ip netns exec attacker python3 -I scripts/firecracker-lab/http-ok.py "$ATTACKER" 80 &
 PIDS+=($!)
-python3 -m http.server 9999 --bind 0.0.0.0 --directory "$WORK/fc" >/dev/null 2>&1 &
+python3 -I scripts/firecracker-lab/http-ok.py 0.0.0.0 9999 &
 PIDS+=($!)
 sudo ip netns exec attacker python3 -I scripts/firecracker-lab/udp-echo.py "$ATTACKER" 53 &
 PIDS+=($!)
@@ -218,7 +218,7 @@ PIDS+=($!)
 if ! curl -s -m 3 -o /dev/null http://169.254.169.254/; then
   attacker ip addr add 169.254.169.254/32 dev lo
   sudo ip route add 169.254.169.254/32 via "$ATTACKER"
-  sudo ip netns exec attacker python3 -m http.server 80 --bind 169.254.169.254 --directory "$WORK/fc" >/dev/null 2>&1 &
+  sudo ip netns exec attacker python3 -I scripts/firecracker-lab/http-ok.py 169.254.169.254 80 &
   PIDS+=($!)
 fi
 wait_for "a metadata service" 10 curl -s -m 3 -o /dev/null http://169.254.169.254/
